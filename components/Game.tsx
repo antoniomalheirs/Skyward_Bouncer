@@ -1,9 +1,11 @@
 'use client';
 
 import Image from 'next/image';
-import React, { useEffect, useRef, useState } from 'react';
-import { Play, Settings, Trophy, RotateCcw, Home, Pause, Volume2, VolumeX, Gem, ShoppingCart, Check, Lock, Share2, LogIn, LogOut, User as UserIcon, Loader2 } from 'lucide-react';
+import React, { useEffect, useRef, useState, useCallback } from 'react';
+import { motion, AnimatePresence } from 'motion/react';
+import { Play, Settings, Trophy, RotateCcw, Home, Pause, Volume2, VolumeX, Gem, ShoppingCart, Check, Lock, Share2, LogIn, LogOut, User as UserIcon, Loader2, ChevronRight, Zap, Crown, Star } from 'lucide-react';
 import { auth, db, googleProvider, signInWithPopup, onAuthStateChanged, FirebaseUser, collection, query, orderBy, limit, onSnapshot, setDoc, doc, getDoc, Timestamp, handleFirestoreError, OperationType, serverTimestamp } from '../firebase';
+import AdUnit from './AdUnit';
 
 // --- Audio System ---
 let audioCtx: AudioContext | null = null;
@@ -157,6 +159,26 @@ interface Particle {
   color: string;
   size: number;
   isWind?: boolean;
+  rotation?: number;
+  rotationSpeed?: number;
+  friction?: number;
+  shrink?: boolean;
+}
+
+interface ImpactRing {
+  x: number;
+  y: number;
+  radius: number;
+  maxRadius: number;
+  alpha: number;
+  color: string;
+  width: number;
+}
+
+interface TrailPoint {
+  x: number;
+  y: number;
+  opacity: number;
 }
 
 interface Player {
@@ -171,6 +193,11 @@ interface Player {
   magnetTimer: number;
   squash: number;
   stretch: number;
+  jumpCount: number;
+  skin: string;
+  trail: TrailPoint[];
+  blinkTimer: number;
+  tilt: number;
 }
 
 const SHOP_COLORS = [
@@ -180,6 +207,7 @@ const SHOP_COLORS = [
   { id: 'pink', color: '#E91E63', price: 50, name: 'Bubblegum' },
   { id: 'white', color: '#FFFFFF', price: 100, name: 'Ghost' },
   { id: 'gold', color: '#FFD700', price: 250, name: 'Golden' },
+  { id: 'neon', color: '#00FF00', price: 400, name: 'Neon' },
 ];
 
 const SHOP_POWERUPS = [
@@ -225,6 +253,11 @@ export default function Game() {
   const [isAuthLoading, setIsAuthLoading] = useState(true);
   const [showLeaderboard, setShowLeaderboard] = useState(false);
   const [touchSide, setTouchSide] = useState<'left' | 'right' | null>(null);
+
+  // Ad Revive mechanic
+  const [hasRevived, setHasRevived] = useState(false);
+  const [isWatchingAd, setIsWatchingAd] = useState(false);
+  const [canCloseAd, setCanCloseAd] = useState(false);
 
   const syncPurchaseToFirebase = async (newGems: number, newColor: string, newUnlocked: string[], newInventory?: Inventory) => {
     if (!user) return;
@@ -375,16 +408,23 @@ export default function Game() {
   const playerRef = useRef<Player>({
     x: CANVAS_WIDTH / 2 - PLAYER_SIZE / 2,
     y: CANVAS_HEIGHT - 100,
-    vx: 0,
-    vy: 0,
     width: PLAYER_SIZE,
     height: PLAYER_SIZE,
-    hasShield: false,
+    vx: 0,
+    vy: 0,
+    jumpCount: 0,
     jetpackTimer: 0,
+    hasShield: false,
     magnetTimer: 0,
-    squash: 1,
     stretch: 1,
+    squash: 1,
+    skin: 'default',
+    trail: [],
+    blinkTimer: 0,
+    tilt: 0,
   });
+
+  const ripplesRef = useRef<{x: number, y: number, r: number, alpha: number}[]>([]); // Added for Impact Ripples
   const platformsRef = useRef<Platform[]>([]);
   const powerUpsRef = useRef<PowerUp[]>([]);
   const enemiesRef = useRef<Enemy[]>([]);
@@ -399,8 +439,10 @@ export default function Game() {
   const lastPlatformIdRef = useRef<number | null>(null);
   const consecutiveRiskyRef = useRef(0);
   const animationFrameId = useRef<number>(0);
-  const screenShakeRef = useRef({ timer: 0, intensity: 0 });
+  const screenShakeRef = useRef({ timer: 0, intensity: 0, rotation: 0 });
   const windForceRef = useRef(0);
+  const hitStopRef = useRef(0);
+  const impactRingsRef = useRef<ImpactRing[]>([]);
 
   // --- Initialization ---
   useEffect(() => {
@@ -431,6 +473,11 @@ export default function Game() {
       magnetTimer: 0,
       squash: 1,
       stretch: 1,
+      jumpCount: 0,
+      skin: 'default',
+      trail: [],
+      blinkTimer: 0,
+      tilt: 0,
     };
     cameraYRef.current = 0;
     scoreRef.current = 0;
@@ -445,8 +492,13 @@ export default function Game() {
     platformIdCounter.current = 0;
     lastPlatformIdRef.current = null;
     consecutiveRiskyRef.current = 0;
-    screenShakeRef.current = { timer: 0, intensity: 0 };
+    screenShakeRef.current = { timer: 0, intensity: 0, rotation: 0 };
     windForceRef.current = 0;
+    hitStopRef.current = 0;
+    impactRingsRef.current = [];
+    setHasRevived(false);
+    setIsWatchingAd(false);
+    setCanCloseAd(false);
 
     // Initial platforms
     for (let i = 0; i < 15; i++) {
@@ -827,6 +879,58 @@ export default function Game() {
     return gap;
   };
 
+  const handleRevive = () => {
+    setIsWatchingAd(true);
+    setCanCloseAd(false);
+    
+    // Display Ad requires attention. Show the close button after 4 seconds.
+    setTimeout(() => {
+      setCanCloseAd(true);
+    }, 4000);
+  };
+
+  const finishRevive = () => {
+    setIsWatchingAd(false);
+    setHasRevived(true);
+    
+    // Revive teleport logic
+    const reviveY = cameraYRef.current + CANVAS_HEIGHT - 60;
+    const reviveX = CANVAS_WIDTH / 2 - 50; // Middle of screen, slightly offset by platform width
+    
+    // Generously clear dangerous nearby platforms that might kill the player on spawn
+    platformsRef.current = platformsRef.current.filter(p => Math.abs(p.y - reviveY) > 80);
+    
+    // Spawn a very safe bouncy platform
+    generatePlatform(reviveY, 100, 'BOUNCY', reviveX);
+    
+    const player = playerRef.current;
+    player.y = reviveY - player.height - 20;
+    player.x = reviveX + 50 - player.width / 2;
+    player.vy = 0;
+    player.vx = 0;
+    
+    // Spawn feedback particles directly
+    for (let i = 0; i < 40; i++) {
+      particlesRef.current.push({
+        x: player.x + player.width/2,
+        y: reviveY,
+        vx: (Math.random() - 0.5) * 12,
+        vy: (Math.random() - 0.5) * 12 - 3,
+        life: 1,
+        maxLife: 1,
+        color: '#FFEB3B',
+        size: Math.random() * 6 + 2,
+        rotation: Math.random() * Math.PI * 2,
+        rotationSpeed: (Math.random() - 0.5) * 0.5,
+        friction: 0.98,
+        shrink: true,
+      });
+    }
+    playSound('powerup', soundEnabledRef.current);
+    
+    setGameState('PLAYING');
+  };
+
   const PLATFORM_TYPES = ['STATIC', 'MOVING', 'FRAGILE', 'FAKE', 'CRUMBLING', 'BOUNCY'] as const;
 
   // --- Main Game Loop ---
@@ -845,11 +949,51 @@ export default function Game() {
       const dt = Math.min((time - lastTime) / 1000, 0.1);
       lastTime = time;
 
+      if (hitStopRef.current > 0) {
+        hitStopRef.current -= dt;
+        draw(ctx);
+        animationFrameId.current = requestAnimationFrame(update);
+        return;
+      }
+
       const player = playerRef.current;
 
-      // Animation recovery
+      // Update Impact Rings
+      impactRingsRef.current.forEach(r => {
+        r.radius += (r.maxRadius - r.radius) * 0.15;
+        r.alpha -= dt * 2.5;
+        r.width = Math.max(0.5, r.width - dt * 5);
+      });
+      impactRingsRef.current = impactRingsRef.current.filter(r => r.alpha > 0);
+
+      // Update Ghost Trail
+      if (Math.abs(player.vy) > 12) {
+        player.trail.push({ x: player.x, y: player.y, opacity: 0.5 });
+        if (player.trail.length > 5) player.trail.shift();
+      } else {
+        if (player.trail.length > 0) player.trail.shift();
+      }
+
+      // Update Ripples
+      ripplesRef.current.forEach(r => {
+        r.r += 4;
+        r.alpha -= 0.04;
+      });
+      ripplesRef.current = ripplesRef.current.filter(r => r.alpha > 0);
+
       player.squash += (1 - player.squash) * 0.15;
       player.stretch += (1 - player.stretch) * 0.15;
+
+      // Masterclass 2.0: Expressions Update
+      // Procedural Blinking
+      player.blinkTimer -= dt;
+      if (player.blinkTimer < -0.15) { // Blink duration
+        player.blinkTimer = 2 + Math.random() * 4; // Reset to 2-6 seconds
+      }
+
+      // Smooth Body Tilting (Target tilt based on VX)
+      const targetTilt = player.vx * 0.035;
+      player.tilt += (targetTilt - player.tilt) * 0.1;
 
       // Helper for particles
       const spawnParticles = (x: number, y: number, color: string, count: number, speed: number = 2) => {
@@ -863,9 +1007,35 @@ export default function Game() {
             maxLife: 1,
             color,
             size: Math.random() * 4 + 2,
+            rotation: Math.random() * Math.PI * 2,
+            rotationSpeed: (Math.random() - 0.5) * 0.5,
+            friction: 0.98,
+            shrink: true,
           });
         }
       };
+
+      // Ambient Skin Particles
+      if (playerColor === '#FFFFFF' && (Math.abs(player.vx) > 1 || Math.abs(player.vy) > 1)) {
+        if (Math.random() < 0.4) {
+          particlesRef.current.push({
+            x: player.x + Math.random() * player.width,
+            y: player.y + Math.random() * player.height,
+            vx: player.vx * -0.2 + (Math.random() - 0.5),
+            vy: player.vy * -0.2 - Math.random() * 2,
+            life: 0.5, maxLife: 0.5, color: 'rgba(255,255,255,0.7)', size: Math.random() * 4 + 2, shrink: true
+          });
+        }
+      } else if (playerColor === '#4CAF50') {
+        if (Math.random() < 0.2) {
+          particlesRef.current.push({
+            x: player.x + Math.random() * player.width,
+            y: player.y + player.height,
+            vx: 0, vy: Math.random() * 2 + 1,
+            life: 0.4, maxLife: 0.4, color: '#4CAF50', size: Math.random() * 3 + 2, shrink: true
+          });
+        }
+      }
 
       // Input handling
       let moveDir = 0;
@@ -1034,7 +1204,13 @@ export default function Game() {
       particlesRef.current.forEach(p => {
         p.x += p.vx;
         p.y += p.vy;
+        if (p.friction !== undefined) {
+          p.vx *= p.friction;
+          p.vy *= p.friction;
+        }
         if (!p.isWind) p.vy += GRAVITY * 0.5;
+        if (p.rotation !== undefined && p.rotationSpeed !== undefined) p.rotation += p.rotationSpeed;
+        if (p.shrink) p.size = Math.max(0.1, p.size - dt * 10);
         p.life -= dt * (p.isWind ? 1 : 2);
       });
       particlesRef.current = particlesRef.current.filter(p => p.life > 0);
@@ -1044,7 +1220,6 @@ export default function Game() {
         p.scale = 1 + Math.sin(performance.now() / 200) * 0.1;
       });
 
-      // Platform updates & collisions
       platformsRef.current.forEach(p => {
         if (p.type === 'MOVING') {
           p.x += p.vx;
@@ -1052,25 +1227,21 @@ export default function Game() {
         }
         p.wobble = (p.wobble || 0) * 0.85;
         if (p.type === 'FAKE') {
-          // Fake platforms fade out when player is near
           if (Math.abs(player.y - p.y) < 200) {
-            // Slower fading at higher scores (>= 6000) for better balance
             const fadeSpeed = scoreRef.current >= 6000 ? 0.005 : 0.01;
             p.opacity -= fadeSpeed;
             if (p.opacity <= 0) p.broken = true;
           }
         }
 
-        // Collision (only falling down)
         if (player.vy > 0 && player.jetpackTimer <= 0) {
           const prevBottom = player.y + player.height - player.vy;
           if (
             player.x + player.width > p.x &&
             player.x < p.x + p.width &&
             player.y + player.height >= p.y &&
-            prevBottom <= p.y + 10 // Added tolerance
+            prevBottom <= p.y + 10
           ) {
-            // Same-platform check: reset combo if player lands on the same block they left
             if (lastPlatformIdRef.current === p.id) {
               comboRef.current = 0;
             } else {
@@ -1080,61 +1251,69 @@ export default function Game() {
             setJumpCombo(comboRef.current);
             lastPlatformIdRef.current = p.id;
 
-            // Visual feedback for high combo
             if (comboRef.current >= 5) {
-              spawnParticles(player.x + player.width/2, player.y + player.height, '#FFD700', 8, 4);
+              spawnParticles(player.x + player.width/2, player.y + player.height, '#FFD700', 12, 5);
               if (comboRef.current % 5 === 0) {
-                screenShakeRef.current = { timer: 0.2, intensity: 8 };
+                screenShakeRef.current = { timer: 0.2, intensity: 10, rotation: 0.05 };
+                hitStopRef.current = 0.04;
               }
             }
 
             if (p.type === 'FRAGILE') {
               p.broken = true;
-              player.vy = JUMP_FORCE * 0.85; // Increased from 0.65
-              player.stretch = 1.3;
-              player.squash = 0.8;
+              player.vy = JUMP_FORCE * 0.85;
+              player.stretch = 1.6;
+              player.squash = 0.6;
               playSound('break', soundEnabledRef.current);
-              spawnParticles(p.x + p.width / 2, p.y + p.height / 2, '#795548', 15, 3);
-              screenShakeRef.current = { timer: 0.15, intensity: 6 };
+              spawnParticles(p.x + p.width / 2, p.y + p.height / 2, '#795548', 25, 5);
+              screenShakeRef.current = { timer: 0.2, intensity: 8, rotation: 0.03 };
+              hitStopRef.current = 0.08;
             } else if (p.type === 'CRUMBLING') {
               if (p.hitsLeft !== undefined) {
                 p.hitsLeft -= 1;
+                spawnParticles(p.x + p.width/2, p.y, '#9E9E9E', 10, 3);
                 if (p.hitsLeft <= 0) {
                   p.broken = true;
-                  player.vy = JUMP_FORCE * 0.95; // Increased from 0.8
-                  player.stretch = 1.4;
-                  player.squash = 0.7;
+                  player.vy = JUMP_FORCE * 1.1;
+                  player.stretch = 1.7;
+                  player.squash = 0.5;
                   playSound('break', soundEnabledRef.current);
-                  spawnParticles(p.x + p.width / 2, p.y + p.height / 2, '#9E9E9E', 20, 4);
-                  screenShakeRef.current = { timer: 0.15, intensity: 6 };
+                  spawnParticles(p.x + p.width/2, p.y + p.height/2, '#757575', 30, 6);
+                  screenShakeRef.current = { timer: 0.25, intensity: 10, rotation: 0.05 };
+                  hitStopRef.current = 0.1;
                 } else {
                   player.vy = JUMP_FORCE;
                   player.y = p.y - player.height;
-                  player.stretch = 1.5;
-                  player.squash = 0.6;
+                  player.stretch = 1.6;
+                  player.squash = 0.5;
                   playSound('jump', soundEnabledRef.current);
-                  spawnParticles(player.x + player.width / 2, player.y + player.height, '#9E9E9E', 8, 1.5);
-                  screenShakeRef.current = { timer: 0.1, intensity: 3 };
+                  spawnParticles(player.x + player.width / 2, player.y + player.height, '#9E9E9E', 10, 2);
+                  screenShakeRef.current = { timer: 0.1, intensity: 4, rotation: 0.01 };
+                  hitStopRef.current = 0.03;
+                  impactRingsRef.current.push({ x: player.x + player.width / 2, y: p.y, radius: 10, maxRadius: 40, alpha: 0.8, color: '#9E9E9E', width: 3 });
                 }
               }
             } else if (p.type === 'BOUNCY') {
               player.vy = SPRING_FORCE * 0.8;
               player.y = p.y - player.height;
-              player.stretch = 1.8;
-              player.squash = 0.5;
-              p.wobble = 10;
+              player.stretch = 2.0;
+              player.squash = 0.3;
+              p.wobble = 15;
               playSound('jump', soundEnabledRef.current);
-              spawnParticles(player.x + player.width / 2, player.y + player.height, '#CDDC39', 12, 2);
-              screenShakeRef.current = { timer: 0.15, intensity: 5 };
+              spawnParticles(player.x + player.width / 2, player.y + player.height, '#CDDC39', 20, 4);
+              screenShakeRef.current = { timer: 0.2, intensity: 7, rotation: 0.02 };
+              hitStopRef.current = 0.06;
+              impactRingsRef.current.push({ x: player.x + player.width / 2, y: p.y, radius: 15, maxRadius: 70, alpha: 1, color: '#CDDC39', width: 5 });
             } else if (p.type !== 'FAKE' || p.opacity > 0.5) {
               player.vy = JUMP_FORCE;
               player.y = p.y - player.height;
               player.stretch = 1.5;
-              player.squash = 0.6;
-              p.wobble = 5;
+              player.squash = 0.5;
+              p.wobble = 8;
               playSound('jump', soundEnabledRef.current);
-              spawnParticles(player.x + player.width / 2, player.y + player.height, 'rgba(255,255,255,0.6)', 8, 1.5);
-              screenShakeRef.current = { timer: 0.1, intensity: 3 };
+              spawnParticles(player.x + player.width / 2, player.y + player.height, 'rgba(255,255,255,0.8)', 12, 2.5);
+              screenShakeRef.current = { timer: 0.1, intensity: 4, rotation: 0.01 };
+              impactRingsRef.current.push({ x: player.x + player.width / 2, y: p.y, radius: 10, maxRadius: 50, alpha: 0.6, color: '#FFFFFF', width: 2 });
             }
           }
         }
@@ -1163,27 +1342,34 @@ export default function Game() {
           let pColor = '#FFF';
           if (p.type === 'SPRING') {
             player.vy = SPRING_FORCE;
-            player.stretch = 2.0;
-            player.squash = 0.4;
+            player.stretch = 2.2;
+            player.squash = 0.3;
             playSound('powerup', soundEnabledRef.current);
             pColor = '#FFEB3B';
-            spawnParticles(player.x + player.width / 2, player.y + player.height, pColor, 15, 3);
-            screenShakeRef.current = { timer: 0.2, intensity: 8 };
+            spawnParticles(player.x + player.width / 2, player.y + player.height, pColor, 25, 5);
+            screenShakeRef.current = { timer: 0.25, intensity: 10, rotation: 0.04 };
+            hitStopRef.current = 0.08;
+            impactRingsRef.current.push({ x: player.x + player.width / 2, y: player.y + player.height, radius: 20, maxRadius: 100, alpha: 1, color: '#FFEB3B', width: 6 });
           }
           if (p.type === 'JETPACK') {
             player.jetpackTimer = 3;
             playSound('powerup', soundEnabledRef.current);
             pColor = '#FF5722';
+            hitStopRef.current = 0.05;
+            screenShakeRef.current = { timer: 0.2, intensity: 6, rotation: 0.02 };
           }
           if (p.type === 'SHIELD') {
             player.hasShield = true;
             playSound('powerup', soundEnabledRef.current);
             pColor = '#00BCD4';
+            hitStopRef.current = 0.05;
           }
           if (p.type === 'MAGNET') {
             player.magnetTimer = 5;
             playSound('powerup', soundEnabledRef.current);
             pColor = '#9C27B0';
+            hitStopRef.current = 0.05;
+            impactRingsRef.current.push({ x: player.x + player.width / 2, y: player.y + player.height / 2, radius: 20, maxRadius: 150, alpha: 0.5, color: '#9C27B0', width: 4 });
           }
           if (p.type === 'COIN') {
             playSound('coin', soundEnabledRef.current);
@@ -1258,10 +1444,17 @@ export default function Game() {
         if (canSave && player.vy > 0 && gameState === 'PLAYING') {
           lastSaveTimeRef.current = performance.now();
           const saviorX = Math.max(0, Math.min(CANVAS_WIDTH - 100, player.x - 30));
-          generatePlatform(cameraYRef.current + CANVAS_HEIGHT - 20, 100, 'BOUNCY', saviorX);
+          const saviorY = cameraYRef.current + CANVAS_HEIGHT - 40;
+          generatePlatform(saviorY, 100, 'BOUNCY', saviorX);
+          
+          // TELEPORT PLAYER ABOVE SAVIOR PLATFORM to ensure they hit it
+          player.y = saviorY - player.height - 20;
+          player.x = saviorX + 50 - player.width / 2;
+          player.vy = 0; // Reset velocity so they drop cleanly onto it
+          
           playSound('powerup', soundEnabledRef.current);
-          screenShakeRef.current = { timer: 0.3, intensity: 10 };
-          spawnParticles(player.x + player.width/2, cameraYRef.current + CANVAS_HEIGHT, '#00BCD4', 30, 8);
+          screenShakeRef.current = { timer: 0.3, intensity: 10, rotation: 0.05 };
+          spawnParticles(player.x + player.width/2, saviorY, '#00BCD4', 30, 8);
         } else {
           handleGameOver();
         }
@@ -1291,7 +1484,6 @@ export default function Game() {
         }
       }
 
-      // Sync currency to Firebase
       if (userRef.current) {
         const currentCoins = parseInt(localStorage.getItem('skyward_coins') || '0', 10);
         const currentGems = parseInt(localStorage.getItem('skyward_gems') || '0', 10);
@@ -1321,6 +1513,7 @@ export default function Game() {
     };
 
     function draw(ctx: CanvasRenderingContext2D) {
+      const player = playerRef.current;
       // RESET TRANSFORM AND CLEAR (Safety measure against scaling/smearing)
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
@@ -1350,6 +1543,13 @@ export default function Game() {
         bgGradient.addColorStop(1, `rgba(15, 12, ${41 + scoreProgress * 20}, 1)`);
       }
       ctx.fillStyle = bgGradient;
+      ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+      // Vignette overlay for cinematic depth
+      const vignette = ctx.createRadialGradient(CANVAS_WIDTH/2, CANVAS_HEIGHT/2, CANVAS_WIDTH * 0.3, CANVAS_WIDTH/2, CANVAS_HEIGHT/2, CANVAS_WIDTH * 0.85);
+      vignette.addColorStop(0, 'rgba(0,0,0,0)');
+      vignette.addColorStop(1, 'rgba(0,0,0,0.35)');
+      ctx.fillStyle = vignette;
       ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
 
       // Draw dynamic celestial body (Sun/Moon/Planet) that rises with score
@@ -1389,6 +1589,29 @@ export default function Game() {
         ctx.beginPath();
         ctx.ellipse(CANVAS_WIDTH * 0.7, celestialY, 90, 20, Math.PI / 8, 0, Math.PI * 2);
         ctx.stroke();
+      }
+
+      // [NEW] God Rays for Level 1
+      if (currentLevel === 1) {
+        ctx.save();
+        const rayCount = 8;
+        const rayAngle = performance.now() * 0.0001;
+        ctx.translate(CANVAS_WIDTH * 0.8, celestialY);
+        for (let i = 0; i < rayCount; i++) {
+          ctx.rotate((Math.PI * 2) / rayCount);
+          const rayGrad = ctx.createLinearGradient(0, 0, 0, 400);
+          rayGrad.addColorStop(0, 'rgba(255, 253, 208, 0.2)');
+          rayGrad.addColorStop(1, 'rgba(255, 253, 208, 0)');
+          ctx.fillStyle = rayGrad;
+          ctx.beginPath();
+          ctx.moveTo(-15, 45);
+          ctx.lineTo(15, 45);
+          ctx.lineTo(80, 400);
+          ctx.lineTo(-80, 400);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
       }
 
       // Draw parallax elements (Clouds/Mountains)
@@ -1524,10 +1747,24 @@ export default function Game() {
       if (screenShakeRef.current.timer > 0) {
         const dx = (Math.random() - 0.5) * screenShakeRef.current.intensity;
         const dy = (Math.random() - 0.5) * screenShakeRef.current.intensity;
-        ctx.translate(dx, dy);
+        ctx.translate(CANVAS_WIDTH / 2 + dx, CANVAS_HEIGHT / 2 + dy);
+        ctx.rotate((Math.random() - 0.5) * (screenShakeRef.current.rotation || 0));
+        ctx.translate(-CANVAS_WIDTH / 2, -CANVAS_HEIGHT / 2);
       }
       
       ctx.translate(0, -cameraYRef.current);
+
+      // Draw Impact Rings
+      impactRingsRef.current.forEach(r => {
+        ctx.strokeStyle = r.color;
+        ctx.lineWidth = r.width;
+        ctx.globalAlpha = r.alpha;
+        ctx.beginPath();
+        // Draw an isometric-ish elliptical ring
+        ctx.ellipse(r.x, r.y, r.radius, r.radius * 0.4, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      });
+      ctx.globalAlpha = 1;
 
       // Draw Platforms
       platformsRef.current.forEach(p => {
@@ -1542,22 +1779,105 @@ export default function Game() {
         }
 
         ctx.globalAlpha = p.opacity;
-        if (p.type === 'STATIC') ctx.fillStyle = '#4CAF50';
-        else if (p.type === 'MOVING') ctx.fillStyle = '#2196F3';
-        else if (p.type === 'FRAGILE') ctx.fillStyle = '#795548';
-        else if (p.type === 'FAKE') ctx.fillStyle = '#E0E0E0';
-        else if (p.type === 'BOUNCY') ctx.fillStyle = '#CDDC39';
-        else if (p.type === 'CRUMBLING') {
-          if (p.hitsLeft === 3) ctx.fillStyle = '#9E9E9E';
-          else if (p.hitsLeft === 2) ctx.fillStyle = '#757575';
-          else ctx.fillStyle = '#424242';
-        }
         
-        // Platform body
-        ctx.fillRect(drawX, drawY, p.width, p.height);
-        // Platform top highlight
-        ctx.fillStyle = 'rgba(255,255,255,0.3)';
-        ctx.fillRect(drawX, drawY, p.width, 4);
+        // Premium Platform Rendering with Gradients and Lighting
+        let gradient = ctx.createLinearGradient(drawX, drawY, drawX, drawY + p.height);
+        
+        if (p.type === 'STATIC') {
+          gradient.addColorStop(0, '#66BB6A');
+          gradient.addColorStop(0.5, '#4CAF50');
+          gradient.addColorStop(1, '#388E3C');
+        } else if (p.type === 'MOVING') {
+          gradient.addColorStop(0, '#42A5F5');
+          gradient.addColorStop(1, '#1976D2');
+        } else if (p.type === 'FRAGILE') {
+          gradient.addColorStop(0, '#8D6E63');
+          gradient.addColorStop(1, '#5D4037');
+        } else if (p.type === 'FAKE') {
+          gradient.addColorStop(0, '#EEEEEE');
+          gradient.addColorStop(1, '#BDBDBD');
+        } else if (p.type === 'BOUNCY') {
+          gradient.addColorStop(0, '#DCE775');
+          gradient.addColorStop(1, '#AFB42B');
+          // Pulse Glow for Bouncy
+          const pulse = (Math.sin(performance.now() / 150) + 1) * 5;
+          ctx.shadowBlur = 10 + pulse;
+          ctx.shadowColor = '#CDDC39';
+        } else if (p.type === 'CRUMBLING') {
+          if (p.hitsLeft === 3) {
+            gradient.addColorStop(0, '#BDBDBD');
+            gradient.addColorStop(1, '#757575');
+          } else if (p.hitsLeft === 2) {
+            gradient.addColorStop(0, '#9E9E9E');
+            gradient.addColorStop(1, '#616161');
+          } else {
+            gradient.addColorStop(0, '#757575');
+            gradient.addColorStop(1, '#424242');
+          }
+        }
+        // Draw 2.5D Extrusion Depth (Bottom Face)
+        const depth = 6;
+        ctx.fillStyle = 'rgba(0,0,0,0.6)';
+        ctx.beginPath();
+        ctx.roundRect(drawX, drawY + p.height - 2, p.width, depth, [0, 0, 4, 4]);
+        ctx.fill();
+
+        // Draw main body with rounded corners
+        ctx.fillStyle = gradient;
+        const radius = 4;
+        ctx.beginPath();
+        ctx.roundRect(drawX, drawY, p.width, p.height, radius);
+        ctx.fill();
+        ctx.shadowBlur = 0; // Reset shadow
+
+        // --- Masterclass 2.0: Detailing ---
+        
+        // 1. Rim Light (Top Edge Highlight) - Reflects the "God Rays"
+        const rimGradient = ctx.createLinearGradient(drawX, drawY, drawX, drawY + 4);
+        rimGradient.addColorStop(0, 'rgba(255, 255, 255, 0.8)');
+        rimGradient.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        ctx.fillStyle = rimGradient;
+        ctx.fillRect(drawX + 2, drawY, p.width - 4, 3);
+
+        // 2. Glass Shell (Oblique Highlights)
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.15)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        // Left oblique
+        ctx.moveTo(drawX + p.width * 0.1, drawY + p.height);
+        ctx.lineTo(drawX + p.width * 0.4, drawY);
+        // Right oblique
+        ctx.moveTo(drawX + p.width * 0.6, drawY + p.height);
+        ctx.lineTo(drawX + p.width * 0.9, drawY);
+        ctx.stroke();
+
+        if (p.type === 'BOUNCY') {
+          // Bouncy Chevron Arrows
+          const offset = (performance.now() / 20) % 20;
+          ctx.beginPath();
+          ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+          ctx.lineWidth = 2;
+          ctx.lineJoin = 'round';
+          for(let i=0; i<3; i++) {
+             const cx = drawX + p.width/2;
+             const cy = drawY + p.height * 0.8 - offset + i * 8;
+             if (cy > drawY && cy < drawY + p.height) {
+               ctx.moveTo(cx - 10, cy + 4);
+               ctx.lineTo(cx, cy - 4);
+               ctx.lineTo(cx + 10, cy + 4);
+             }
+          }
+          ctx.stroke();
+        }
+
+        // 3. Inner Shadow/Highlight (Existing, refined)
+        ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(drawX + 1, drawY + 1, p.width - 2, p.height - 2);
+        
+        // 4. Volume Depth (Bottom Darkening)
+        ctx.fillStyle = 'rgba(0,0,0,0.25)';
+        ctx.fillRect(drawX, drawY + p.height - 4, p.width, 4);
 
         // Draw cracks for crumbling platforms
         if (p.type === 'CRUMBLING' && p.hitsLeft !== undefined && p.hitsLeft < 3) {
@@ -1600,6 +1920,24 @@ export default function Game() {
 
         ctx.shadowBlur = 10 + Math.sin(performance.now() / 150) * 5;
         ctx.shadowColor = pColor;
+
+        // --- NEW: Orbital Aura ---
+        if (p.type !== 'COIN' && p.type !== 'GEM') {
+          const angle = performance.now() / 500;
+          let auraColor = '255,255,255';
+          if (pColor === '#FFEB3B') auraColor = '255,235,59';
+          else if (pColor === '#FF5722') auraColor = '255,87,34';
+          else if (pColor === '#00BCD4') auraColor = '0,188,212';
+          else if (pColor === '#9C27B0') auraColor = '156,39,176';
+          
+          ctx.beginPath();
+          ctx.strokeStyle = `rgba(${auraColor}, 0.5)`;
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([4, 4]);
+          ctx.arc(p.x + 10, p.y + 10, 18, angle, angle + Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
 
         if (p.type === 'GEM') {
           // Draw Faceted Diamond
@@ -1770,29 +2108,159 @@ export default function Game() {
       particlesRef.current.forEach(p => {
         ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
         ctx.fillStyle = p.color;
-        ctx.fillRect(p.x, p.y, p.size, p.size);
+        ctx.beginPath();
+        ctx.arc(p.x + p.size/2, p.y + p.size/2, p.size/2, 0, Math.PI * 2);
+        ctx.fill();
+        // Soft glow for bright particles
+        if (p.size > 3 && !p.isWind) {
+          ctx.globalAlpha = Math.max(0, (p.life / p.maxLife) * 0.3);
+          ctx.beginPath();
+          ctx.arc(p.x + p.size/2, p.y + p.size/2, p.size, 0, Math.PI * 2);
+          ctx.fill();
+        }
       });
       ctx.globalAlpha = 1;
 
+      // Draw Ghost Trails
+      player.trail.forEach((t, i) => {
+        ctx.globalAlpha = t.opacity * (i / player.trail.length);
+        ctx.fillStyle = player.skin === 'default' ? '#FF5252' : '#FFD700';
+        ctx.fillRect(t.x, t.y, player.width, player.height);
+      });
+      ctx.globalAlpha = 1;
+
+      // Draw Ripples
+      ripplesRef.current.forEach(r => {
+        ctx.strokeStyle = `rgba(255, 255, 255, ${r.alpha})`;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(r.x, r.y, r.r, 0, Math.PI * 2);
+        ctx.stroke();
+      });
+
+      // --- Draw Player Shadow ---
+      // Cast a soft shadow on the platform directly below
+      const shadowY = platformsRef.current
+        .filter(p => p.y > player.y && Math.abs(p.x + p.width / 2 - (player.x + player.width / 2)) < p.width / 2 + 15)
+        .reduce((minY, p) => Math.min(minY, p.y), Infinity);
+
+      if (shadowY !== Infinity && shadowY - player.y < 300) {
+        const distance = shadowY - (player.y + player.height);
+        const shadowAlpha = Math.max(0, 0.3 * (1 - distance / 300));
+        const shadowScale = 0.5 + (distance / 300) * 0.5;
+        
+        ctx.fillStyle = `rgba(0, 0, 0, ${shadowAlpha})`;
+        ctx.beginPath();
+        ctx.ellipse(player.x + player.width / 2, shadowY, (player.width / 2) * shadowScale, 4 * shadowScale, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
       // Draw Player
-      const player = playerRef.current;
       const drawWidth = player.width * player.squash;
       const drawHeight = player.height * player.stretch;
-      const drawX = player.x + (player.width - drawWidth) / 2;
-      const drawY = player.y + (player.height - drawHeight) / 2;
+      const centerX = player.x + player.width / 2;
+      const centerY = player.y + player.height / 2;
 
-      ctx.fillStyle = playerColor;
-      ctx.fillRect(drawX, drawY, drawWidth, drawHeight);
+      ctx.save();
+      ctx.translate(centerX, centerY);
+      ctx.rotate(player.tilt);
       
-      // Player details
+      const drawX = -drawWidth / 2;
+      const drawY = -drawHeight / 2;
+
+      // Skin Specific Body Mods
+      if (playerColor === '#FFFFFF') { // Ghost Skin
+        ctx.fillStyle = playerColor;
+        ctx.globalAlpha = 0.8;
+        ctx.beginPath();
+        ctx.roundRect(drawX, drawY, drawWidth, drawHeight * 0.8, 8);
+        // Wavy bottom
+        const waveCount = 3;
+        const waveW = drawWidth / waveCount;
+        for (let i = 0; i < waveCount; i++) {
+          const wx = drawX + i * waveW;
+          const wy = drawY + drawHeight * 0.8;
+          const waveOff = Math.sin(performance.now() / 200 + i) * 5;
+          ctx.quadraticCurveTo(wx + waveW / 2, wy + 15 + waveOff, wx + waveW, wy);
+        }
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      } else if (playerColor === '#00FF00') { // Neon Skin
+        ctx.fillStyle = '#000';
+        ctx.fillRect(drawX, drawY, drawWidth, drawHeight);
+        ctx.strokeStyle = '#00FF00';
+        ctx.lineWidth = 3;
+        ctx.shadowBlur = 15;
+        ctx.shadowColor = '#00FF00';
+        ctx.strokeRect(drawX, drawY, drawWidth, drawHeight);
+        ctx.shadowBlur = 0;
+      } else {
+        ctx.fillStyle = playerColor;
+        ctx.fillRect(drawX, drawY, drawWidth, drawHeight);
+      }
+      
+      // Player details (Eyes)
+      const isBlinking = player.blinkTimer < 0;
       ctx.fillStyle = '#333';
-      // Eyes
-      const eyeOffsetX = (player.vx > 0 ? 5 : player.vx < 0 ? -5 : 0) * player.squash;
-      const eyeY = drawY + 5 * player.stretch;
-      const eyeSize = 5 * Math.min(player.squash, player.stretch);
       
-      ctx.fillRect(drawX + 5 * player.squash + eyeOffsetX, eyeY, eyeSize, eyeSize);
-      ctx.fillRect(drawX + 20 * player.squash + eyeOffsetX, eyeY, eyeSize, eyeSize);
+      const eyeY = drawY + 8 * player.stretch;
+      const eyeSize = 6 * Math.min(player.squash, player.stretch);
+      const eyeSpacing = 15 * player.squash;
+      
+      // Pupils follow movement
+      const pupilX = (player.vx / MAX_SPEED) * 2;
+      const pupilY = (player.vy / 15) * 2;
+
+      const drawEye = (ex: number) => {
+        if (isBlinking) {
+          ctx.strokeStyle = '#333';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(ex - eyeSize / 2, eyeY + eyeSize / 2);
+          ctx.lineTo(ex + eyeSize / 2, eyeY + eyeSize / 2);
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = '#FFF';
+          ctx.fillRect(ex - eyeSize / 2, eyeY, eyeSize, eyeSize);
+          // Pupil
+          ctx.fillStyle = '#333';
+          ctx.fillRect(ex - 1.5 + pupilX, eyeY + 1.5 + pupilY, 3, 3);
+        }
+      };
+
+      drawEye(drawX + drawWidth / 2 - eyeSpacing / 2);
+      drawEye(drawX + drawWidth / 2 + eyeSpacing / 2);
+
+      // Golden Skin Crown
+      if (playerColor === '#FFD700') {
+        ctx.fillStyle = '#FFD700';
+        ctx.strokeStyle = '#B8860B';
+        ctx.lineWidth = 1;
+        const cx = 0;
+        const cy = drawY - 8;
+        ctx.beginPath();
+        ctx.moveTo(cx - 10, cy);
+        ctx.lineTo(cx - 12, cy - 8);
+        ctx.lineTo(cx - 6, cy - 4);
+        ctx.lineTo(cx, cy - 10);
+        ctx.lineTo(cx + 6, cy - 4);
+        ctx.lineTo(cx + 12, cy - 8);
+        ctx.lineTo(cx + 10, cy);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      // Classic Blush
+      if (playerColor === '#FF9800' && player.vy < 0) {
+        ctx.fillStyle = 'rgba(255, 0, 0, 0.3)';
+        ctx.beginPath();
+        ctx.arc(drawX + 5, drawY + 15, 3, 0, Math.PI * 2);
+        ctx.arc(drawX + drawWidth - 5, drawY + 15, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.restore();
 
       if (player.hasShield) {
         ctx.beginPath();
@@ -2015,8 +2483,9 @@ export default function Game() {
   };
 
   return (
-    <div className="flex flex-col items-center justify-center min-h-screen bg-slate-900 text-slate-100 font-sans select-none p-4">
-      <div className="relative w-[500px] h-[750px] bg-sky-400 rounded-xl overflow-hidden shadow-2xl shadow-indigo-500/20 ring-1 ring-white/10">
+    <div className="flex flex-col items-center justify-center min-h-screen bg-slate-950 bg-pattern text-slate-100 select-none p-4">
+      <div className="game-container">
+      <div className="relative w-[500px] max-w-[100vw] h-[750px] max-h-[100vh] bg-sky-400 rounded-[18px] overflow-hidden shadow-2xl shadow-indigo-500/30">
         
         {/* Game Canvas */}
         <canvas
@@ -2033,7 +2502,6 @@ export default function Game() {
           onMouseUp={handleMouseUp}
           onMouseLeave={handleMouseUp}
         />
-
         {/* Touch Control Indicators */}
         {gameState === 'PLAYING' && touchSide !== null && (
           <div className="absolute inset-0 pointer-events-none">
@@ -2041,51 +2509,52 @@ export default function Game() {
             <div className={`absolute inset-y-0 right-0 w-1/2 bg-white/5 transition-opacity duration-200 ${touchSide === 'right' ? 'opacity-100' : 'opacity-0'}`} />
           </div>
         )}
-
-        {/* HUD */}
+        {/* HUD Overlay */}
         {gameState === 'PLAYING' && (
-          <div className="absolute top-0 left-0 w-full p-4 flex justify-between items-start pointer-events-none">
-            <div className="flex flex-col">
-              <div className="flex items-baseline gap-2">
-                <span className="text-3xl font-black text-white drop-shadow-md">{score}m</span>
-                {jumpCombo > 0 && (
-                  <span className="text-xl font-black italic text-yellow-400 animate-bounce drop-shadow-[0_0_8px_rgba(250,204,21,0.6)]">
-                    {jumpCombo}x!
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center gap-2 mt-1">
-                <span className="text-xs font-bold uppercase tracking-wider text-white/80 drop-shadow">Lvl {level}</span>
-                <div className="w-20 h-2 bg-black/30 rounded-full overflow-hidden">
-                  <div 
-                    className="h-full bg-white transition-all duration-300" 
-                    style={{ width: `${Math.min(100, ((score % 1000) / 1000) * 100)}%` }}
-                  />
+          <div className="absolute top-0 left-0 w-full p-3 flex justify-between items-start pointer-events-none z-10">
+            <div className="flex flex-col gap-1.5">
+              {/* Score Plate */}
+              <div className="glass-card p-2.5 pointer-events-auto">
+                <div className="text-white/40 text-[8px] font-bold uppercase tracking-[0.15em] mb-0.5">Score</div>
+                <div className="text-white text-2xl font-black tabular-nums leading-none tracking-tight">
+                  {score.toLocaleString()}
                 </div>
               </div>
+              
+              {/* Combo Plate */}
+              {jumpCombo > 0 && (
+                <div className="glass-card px-2.5 py-1 flex items-center gap-1.5">
+                  <span className="text-yellow-400 font-black text-sm">×{jumpCombo}</span>
+                  <span className="text-white/50 text-[9px] font-bold uppercase tracking-wider">Combo</span>
+                  {jumpCombo >= 5 && <Zap size={10} className="text-yellow-400 fill-yellow-400" />}
+                </div>
+              )}
             </div>
-            <div className="flex items-center gap-4">
-              <div className="flex items-center gap-1 text-fuchsia-400 font-bold drop-shadow">
-                <Gem size={16} className="text-fuchsia-400 fill-fuchsia-400/50" />
-                {gems}
+
+            <div className="flex gap-1.5 pointer-events-auto">
+              {/* Currency */}
+              <div className="glass-card p-1.5 flex items-center gap-2 h-fit">
+                <div className="flex items-center gap-1 px-1.5 py-0.5 bg-yellow-400/15 rounded-md">
+                  <div className="w-1.5 h-1.5 rounded-full bg-yellow-400" />
+                  <span className="text-yellow-400 font-bold text-xs tabular-nums">{coins}</span>
+                </div>
+                <div className="flex items-center gap-1 px-1.5 py-0.5 bg-fuchsia-400/15 rounded-md">
+                  <div className="w-1.5 h-1.5 rounded-full bg-fuchsia-400" />
+                  <span className="text-fuchsia-400 font-bold text-xs tabular-nums">{gems}</span>
+                </div>
               </div>
-              <div className="flex items-center gap-1 text-yellow-400 font-bold drop-shadow">
-                <div className="w-4 h-4 rounded-full bg-yellow-400 border border-yellow-600" />
-                {coins}
-              </div>
+
               <button 
                 onClick={() => setGameState('PAUSED')}
-                className="pointer-events-auto p-2 bg-black/40 hover:bg-black/60 rounded-full transition-colors"
+                className="p-2.5 glass-card text-white/70 hover:bg-white/15 active:scale-95 transition-all"
               >
-                <Pause size={20} className="text-white" />
+                <Pause size={16} fill="currentColor" />
               </button>
             </div>
           </div>
         )}
-
-        {/* In-Game Action Bar - Solid background for stability */}
         {gameState === 'PLAYING' && (
-          <div className="absolute right-4 bottom-6 flex flex-col gap-2 pointer-events-auto bg-slate-900/80 p-2 rounded-2xl border border-white/10 shadow-2xl z-20">
+          <div className="absolute right-3 bottom-5 flex flex-col gap-1.5 pointer-events-auto glass-card-strong p-1.5 z-20">
             {SHOP_POWERUPS.map((item) => {
               const count = inventory[item.type];
               const isActive = (item.type === 'SHIELD' && playerRef.current.hasShield) || 
@@ -2102,7 +2571,6 @@ export default function Game() {
                       localStorage.setItem('skyward_inventory', JSON.stringify(newInventory));
                       if (user) syncPurchaseToFirebase(gems, playerColor, unlockedColors, newInventory);
                       
-                      // Apply Effect
                       const player = playerRef.current;
                       if (item.type === 'JETPACK') player.jetpackTimer = 3;
                       else if (item.type === 'SHIELD') player.hasShield = true;
@@ -2111,7 +2579,6 @@ export default function Game() {
 
                       playSound('powerup', soundEnabledRef.current);
                       
-                      // Activation Particles
                       for (let i = 0; i < 20; i++) {
                         particlesRef.current.push({
                           x: player.x + player.width/2,
@@ -2126,17 +2593,17 @@ export default function Game() {
                       }
                     }
                   }}
-                  className={`relative w-9 h-9 rounded-xl flex items-center justify-center text-lg transition-all ${
+                  className={`relative w-8 h-8 rounded-lg flex items-center justify-center text-base transition-all ${
                     count > 0 
                       ? isActive 
-                        ? 'bg-white text-black scale-90 ring-2 ring-white/50' 
-                        : 'bg-white/10 hover:bg-white/20 active:scale-90 border border-white/20'
-                      : 'bg-black/40 opacity-30 cursor-not-allowed grayscale'
+                        ? 'bg-white text-black scale-90 ring-2 ring-white/50 shadow-md' 
+                        : 'bg-white/8 hover:bg-white/15 active:scale-90 border border-white/10'
+                      : 'bg-black/30 opacity-25 cursor-not-allowed grayscale'
                   }`}
                 >
                   {item.icon}
                   {count > 0 && (
-                    <span className="absolute -top-1 -left-1 bg-yellow-400 text-black text-[8px] font-black min-w-[16px] h-[16px] rounded-full flex items-center justify-center border-2 border-slate-900 shadow-lg px-0.5">
+                    <span className="absolute -top-0.5 -left-0.5 bg-gradient-to-br from-yellow-400 to-orange-500 text-black text-[7px] font-black min-w-[14px] h-[14px] rounded-full flex items-center justify-center border border-slate-900 shadow-md px-0.5">
                       {count}
                     </span>
                   )}
@@ -2148,154 +2615,214 @@ export default function Game() {
 
         {/* Main Menu */}
         {gameState === 'MENU' && (
-          <div className="absolute inset-0 bg-slate-900 flex flex-col items-center justify-center p-6">
-            <div className="mb-12 text-center transform -skew-x-6">
-              <h1 className="text-5xl font-black text-transparent bg-clip-text bg-gradient-to-br from-orange-400 to-red-600 uppercase tracking-tighter">
+          <motion.div 
+            initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+            className="absolute inset-0 flex flex-col items-center justify-center p-6 overflow-hidden"
+            style={{ background: 'linear-gradient(135deg, #0f0c29 0%, #1a1a3e 40%, #24243e 100%)' }}
+          >
+            {/* Animated background particles */}
+            <div className="absolute inset-0 pointer-events-none overflow-hidden">
+              {[...Array(12)].map((_, i) => (
+                <div key={i} className="absolute rounded-full opacity-20" style={{
+                  width: `${4 + Math.random() * 6}px`, height: `${4 + Math.random() * 6}px`,
+                  left: `${Math.random() * 100}%`, bottom: `-5%`,
+                  background: ['#f97316', '#8b5cf6', '#06b6d4', '#ec4899'][i % 4],
+                  animation: `particle-drift ${8 + Math.random() * 12}s linear infinite`,
+                  animationDelay: `${Math.random() * 8}s`,
+                }} />
+              ))}
+            </div>
+
+            {/* Title */}
+            <motion.div 
+              initial={{ y: -30, opacity: 0 }} animate={{ y: 0, opacity: 1 }} 
+              transition={{ duration: 0.6, ease: 'easeOut' }}
+              className="mb-10 text-center animate-title-glow"
+            >
+              <h1 className="text-6xl font-black uppercase tracking-tighter shimmer-text leading-none">
                 Skyward
               </h1>
-              <h1 className="text-5xl font-black text-white uppercase tracking-tighter -mt-2">
+              <h1 className="text-6xl font-black text-white uppercase tracking-tighter -mt-1 drop-shadow-[0_0_30px_rgba(255,255,255,0.15)]">
                 Bouncer
               </h1>
-            </div>
+              <div className="mt-2 h-[2px] w-32 mx-auto bg-gradient-to-r from-transparent via-orange-500/60 to-transparent" />
+            </motion.div>
 
-            <button 
-              onClick={initGame}
-              className="group relative flex items-center justify-center gap-2 w-64 py-4 bg-white text-black font-bold text-xl rounded-full hover:scale-105 active:scale-95 transition-all mb-4"
+            {/* Character Preview */}
+            <motion.div
+              initial={{ scale: 0 }} animate={{ scale: 1 }}
+              transition={{ delay: 0.2, type: 'spring', stiffness: 200 }}
+              className="mb-6 animate-float"
             >
-              <Play className="fill-black" />
+              <div className="w-14 h-14 rounded-lg shadow-lg relative" style={{ backgroundColor: playerColor, boxShadow: `0 0 25px ${playerColor}40` }}>
+                <div className="flex gap-2 justify-center pt-3">
+                  <div className="w-2.5 h-2.5 bg-slate-900 rounded-sm" />
+                  <div className="w-2.5 h-2.5 bg-slate-900 rounded-sm" />
+                </div>
+              </div>
+            </motion.div>
+
+            {/* Play Button */}
+            <motion.button
+              initial={{ y: 20, opacity: 0 }} animate={{ y: 0, opacity: 1 }}
+              transition={{ delay: 0.3, duration: 0.5 }}
+              onClick={initGame}
+              className="group relative flex items-center justify-center gap-3 w-72 py-4 bg-gradient-to-r from-orange-500 to-red-600 text-white font-extrabold text-xl rounded-2xl hover:scale-105 active:scale-95 transition-transform mb-6 animate-glow-pulse-play shadow-xl"
+            >
+              <Play className="fill-white" size={22} />
               PLAY NOW
-            </button>
+              <ChevronRight size={18} className="absolute right-5 opacity-0 group-hover:opacity-100 group-hover:translate-x-1 transition-all" />
+            </motion.button>
 
-            <div className="flex gap-4">
-              <div className="flex flex-col items-center justify-center w-20 h-20 bg-white/5 rounded-2xl border border-white/10">
-                <Trophy size={20} className="text-yellow-400 mb-1" />
-                <span className="text-[10px] text-white/50 uppercase font-bold">Best</span>
-                <span className="text-base font-bold">{highScore}m</span>
+            {/* Stats Row */}
+            <motion.div 
+              initial={{ y: 20, opacity: 0 }} animate={{ y: 0, opacity: 1 }}
+              transition={{ delay: 0.4 }}
+              className="flex gap-3"
+            >
+              <div className="glass-card flex flex-col items-center justify-center w-24 h-[76px] hover:bg-white/10 transition-colors">
+                <Trophy size={18} className="text-yellow-400 mb-1.5" />
+                <span className="text-[9px] text-white/40 uppercase font-bold tracking-wider">Best</span>
+                <span className="text-lg font-black text-white tabular-nums">{highScore}<span className="text-xs text-white/40">m</span></span>
               </div>
-              <div className="flex flex-col items-center justify-center w-20 h-20 bg-white/5 rounded-2xl border border-white/10">
-                <div className="w-5 h-5 rounded-full bg-yellow-400 border-2 border-yellow-600 mb-1" />
-                <span className="text-[10px] text-white/50 uppercase font-bold">Coins</span>
-                <span className="text-base font-bold">{coins}</span>
+              <div className="glass-card flex flex-col items-center justify-center w-24 h-[76px] hover:bg-white/10 transition-colors">
+                <div className="w-4 h-4 rounded-full bg-gradient-to-br from-yellow-300 to-yellow-600 mb-1.5 shadow-[0_0_10px_rgba(250,204,21,0.4)]" />
+                <span className="text-[9px] text-white/40 uppercase font-bold tracking-wider">Coins</span>
+                <span className="text-lg font-black text-yellow-400 tabular-nums">{coins}</span>
               </div>
-              <div className="flex flex-col items-center justify-center w-20 h-20 bg-white/5 rounded-2xl border border-white/10">
-                <Gem size={20} className="text-fuchsia-400 fill-fuchsia-400/50 mb-1" />
-                <span className="text-[10px] text-white/50 uppercase font-bold">Gems</span>
-                <span className="text-base font-bold">{gems}</span>
+              <div className="glass-card flex flex-col items-center justify-center w-24 h-[76px] hover:bg-white/10 transition-colors">
+                <Gem size={16} className="text-fuchsia-400 fill-fuchsia-400/30 mb-1.5" />
+                <span className="text-[9px] text-white/40 uppercase font-bold tracking-wider">Gems</span>
+                <span className="text-lg font-black text-fuchsia-400 tabular-nums">{gems}</span>
               </div>
-            </div>
+            </motion.div>
 
-            <div className="flex gap-4 mt-6">
+            {/* Action Buttons */}
+            <motion.div 
+              initial={{ y: 20, opacity: 0 }} animate={{ y: 0, opacity: 1 }}
+              transition={{ delay: 0.5 }}
+              className="flex gap-3 mt-5"
+            >
               <button
                 onClick={() => setGameState('SHOP')}
-                className="flex items-center justify-center gap-2 px-6 py-3 bg-fuchsia-600 hover:bg-fuchsia-500 text-white font-bold rounded-full transition-colors"
+                className="flex items-center justify-center gap-2 px-7 py-3 bg-gradient-to-r from-fuchsia-600 to-purple-700 hover:from-fuchsia-500 hover:to-purple-600 text-white font-bold rounded-xl transition-all hover:scale-105 active:scale-95 shadow-lg shadow-fuchsia-900/30"
               >
-                <ShoppingCart size={20} />
+                <ShoppingCart size={18} />
                 SHOP
               </button>
               <button
                 onClick={() => setShowLeaderboard(true)}
-                className="flex items-center justify-center gap-2 px-6 py-3 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-full transition-colors"
+                className="flex items-center justify-center gap-2 px-7 py-3 bg-gradient-to-r from-indigo-600 to-blue-700 hover:from-indigo-500 hover:to-blue-600 text-white font-bold rounded-xl transition-all hover:scale-105 active:scale-95 shadow-lg shadow-indigo-900/30"
               >
-                <Trophy size={20} />
+                <Trophy size={18} />
                 RANK
               </button>
-            </div>
+            </motion.div>
 
             {/* Auth Section */}
-            <div className="mt-8 flex flex-col items-center">
+            <motion.div 
+              initial={{ opacity: 0 }} animate={{ opacity: 1 }}
+              transition={{ delay: 0.7 }}
+              className="mt-7 flex flex-col items-center"
+            >
               {isAuthLoading ? (
-                <Loader2 className="animate-spin text-white/20" />
+                <Loader2 className="animate-spin text-white/20" size={20} />
               ) : user ? (
-                <div className="flex items-center gap-3 bg-white/5 px-4 py-2 rounded-full border border-white/10">
+                <div className="flex items-center gap-3 glass-card px-4 py-2.5">
                   {user.photoURL ? (
-                    <div className="relative w-6 h-6 rounded-full overflow-hidden">
-                      <Image 
-                        src={user.photoURL} 
-                        alt={user.displayName || ''} 
-                        fill
-                        className="object-cover"
-                        referrerPolicy="no-referrer"
-                      />
+                    <div className="relative w-7 h-7 rounded-full overflow-hidden ring-2 ring-white/20">
+                      <Image src={user.photoURL} alt={user.displayName || ''} fill className="object-cover" referrerPolicy="no-referrer" />
                     </div>
                   ) : (
                     <UserIcon size={16} className="text-white/50" />
                   )}
                   <span className="text-xs font-bold text-white/80">{user.displayName}</span>
-                  <button onClick={handleLogout} className="text-white/30 hover:text-red-400 transition-colors">
+                  <button onClick={handleLogout} className="text-white/30 hover:text-red-400 transition-colors ml-1">
                     <LogOut size={14} />
                   </button>
                 </div>
               ) : (
                 <button
                   onClick={handleLogin}
-                  className="flex items-center gap-2 px-4 py-2 bg-white/5 hover:bg-white/10 text-white/70 text-xs font-bold rounded-full border border-white/10 transition-all"
+                  className="flex items-center gap-2 px-5 py-2.5 glass-card hover:bg-white/10 text-white/60 text-xs font-bold transition-all"
                 >
                   <LogIn size={14} />
                   SIGN IN TO SAVE SCORE
                 </button>
               )}
-            </div>
+            </motion.div>
 
-            <div className="absolute bottom-6 text-xs text-white/40 uppercase tracking-widest font-bold">
-              Tap sides to move
+            <div className="absolute bottom-5 text-[10px] text-white/25 uppercase tracking-[0.2em] font-semibold">
+              Tap sides to move · v2.0
             </div>
             
             <button
               onClick={() => setSoundEnabled(!soundEnabled)}
-              className="absolute top-6 right-6 p-3 bg-white/10 hover:bg-white/20 rounded-full transition-colors"
+              className="absolute top-5 right-5 p-2.5 glass-card hover:bg-white/15 transition-all"
             >
-              {soundEnabled ? <Volume2 size={24} className="text-white" /> : <VolumeX size={24} className="text-white/50" />}
+              {soundEnabled ? <Volume2 size={20} className="text-white/80" /> : <VolumeX size={20} className="text-white/30" />}
             </button>
-          </div>
+          </motion.div>
         )}
 
         {gameState === 'SHOP' && (
-          <div className="absolute inset-0 bg-slate-900 flex flex-col items-center p-6 overflow-hidden">
-            <div className="w-full flex justify-between items-center mb-6 mt-4">
+          <motion.div
+            initial={{ opacity: 0, x: 50 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -50 }}
+            transition={{ duration: 0.3 }}
+            className="absolute inset-0 flex flex-col items-center p-6 overflow-hidden"
+            style={{ background: 'linear-gradient(160deg, #0f0c29 0%, #1a1a3e 50%, #302b63 100%)' }}
+          >
+            <div className="w-full flex justify-between items-center mb-5 mt-3">
               <button 
                 onClick={() => setGameState('MENU')}
-                className="p-2 bg-white/10 hover:bg-white/20 rounded-full transition-colors"
+                className="p-2.5 glass-card hover:bg-white/15 transition-all"
               >
-                <Home size={24} className="text-white" />
+                <Home size={20} className="text-white/80" />
               </button>
               <div className="flex gap-2">
-                <div className="flex items-center gap-2 text-yellow-400 font-bold bg-yellow-900/30 px-3 py-1.5 rounded-full border border-yellow-500/30">
-                  <div className="w-4 h-4 rounded-full bg-yellow-400 border border-yellow-600" />
+                <div className="flex items-center gap-2 text-yellow-400 font-bold glass-card px-3 py-1.5 text-sm">
+                  <div className="w-3.5 h-3.5 rounded-full bg-gradient-to-br from-yellow-300 to-yellow-600 shadow-[0_0_8px_rgba(250,204,21,0.4)]" />
                   {coins}
                 </div>
-                <div className="flex items-center gap-2 text-fuchsia-400 font-bold bg-fuchsia-900/30 px-3 py-1.5 rounded-full border border-fuchsia-500/30">
-                  <Gem size={18} className="fill-fuchsia-400/50" />
+                <div className="flex items-center gap-2 text-fuchsia-400 font-bold glass-card px-3 py-1.5 text-sm">
+                  <Gem size={14} className="fill-fuchsia-400/40" />
                   {gems}
                 </div>
               </div>
             </div>
 
             {/* Shop Tabs */}
-            <div className="flex w-full mb-6 bg-white/5 p-1 rounded-xl border border-white/10">
+            <div className="flex w-full mb-5 glass-card p-1 relative">
+              <div 
+                className="absolute top-1 bottom-1 bg-gradient-to-r from-orange-500 to-red-600 rounded-[12px] transition-all duration-300 ease-out shadow-lg"
+                style={{ left: shopTab === 'POWERUPS' ? '4px' : '50%', width: 'calc(50% - 8px)' }}
+              />
               <button 
                 onClick={() => setShopTab('POWERUPS')}
-                className={`flex-1 py-3 font-bold rounded-lg transition-all ${shopTab === 'POWERUPS' ? 'bg-white text-black' : 'text-white/50 hover:text-white'}`}
+                className={`flex-1 py-2.5 font-bold rounded-xl transition-all relative z-10 text-sm ${shopTab === 'POWERUPS' ? 'text-white' : 'text-white/40 hover:text-white/70'}`}
               >
-                POWER-UPS
+                ⚡ POWER-UPS
               </button>
               <button 
                 onClick={() => setShopTab('SKINS')}
-                className={`flex-1 py-3 font-bold rounded-lg transition-all ${shopTab === 'SKINS' ? 'bg-white text-black' : 'text-white/50 hover:text-white'}`}
+                className={`flex-1 py-2.5 font-bold rounded-xl transition-all relative z-10 text-sm ${shopTab === 'SKINS' ? 'text-white' : 'text-white/40 hover:text-white/70'}`}
               >
-                SKINS
+                🎨 SKINS
               </button>
             </div>
 
             <div className="w-full flex-1 overflow-y-auto pr-2 custom-scrollbar pb-8">
               {shopTab === 'SKINS' ? (
-                <div className="grid grid-cols-2 gap-4 w-full">
-                  {SHOP_COLORS.map((item) => {
+                <div className="grid grid-cols-2 gap-3 w-full">
+                  {SHOP_COLORS.map((item, index) => {
                     const isUnlocked = unlockedColors.includes(item.id);
                     const isEquipped = playerColor === item.color;
 
                     return (
-                      <button
+                      <motion.button
                         key={item.id}
+                        initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}
+                        transition={{ delay: index * 0.05 }}
                         onClick={() => {
                           if (isUnlocked) {
                             setPlayerColor(item.color);
@@ -2314,66 +2841,67 @@ export default function Game() {
                           }
                         }}
                         disabled={!isUnlocked && gems < item.price}
-                        className={`relative flex flex-col items-center p-4 rounded-2xl border-2 transition-all ${
+                        className={`relative flex flex-col items-center p-4 rounded-2xl border-2 transition-all hover:scale-[1.03] active:scale-[0.97] ${
                           isEquipped 
-                            ? 'border-white bg-white/10' 
+                            ? 'border-white/60 bg-white/10 shadow-lg' 
                             : isUnlocked 
-                              ? 'border-white/20 bg-white/5 hover:border-white/50' 
+                              ? 'border-white/15 bg-white/5 hover:border-white/40' 
                               : gems >= item.price
-                                ? 'border-fuchsia-500/50 bg-fuchsia-900/20 hover:border-fuchsia-400'
-                                : 'border-white/5 bg-black/50 opacity-50 cursor-not-allowed'
+                                ? 'border-fuchsia-500/40 bg-fuchsia-900/15 hover:border-fuchsia-400/60'
+                                : 'border-white/5 bg-black/40 opacity-40 cursor-not-allowed'
                         }`}
                       >
+                        {isEquipped && <div className="absolute -top-1 -right-1 w-5 h-5 bg-green-500 rounded-full flex items-center justify-center shadow-lg"><Check size={10} className="text-white" /></div>}
                         <div 
-                          className="w-12 h-12 rounded-lg mb-3 shadow-inner"
-                          style={{ backgroundColor: item.color }}
+                          className="w-12 h-12 rounded-xl mb-2.5 shadow-lg relative"
+                          style={{ backgroundColor: item.color, boxShadow: `0 0 20px ${item.color}30` }}
                         >
-                          <div className="flex gap-2 justify-center mt-2">
-                            <div className="w-2 h-2 bg-slate-800" />
-                            <div className="w-2 h-2 bg-slate-800" />
+                          <div className="flex gap-2 justify-center pt-2.5">
+                            <div className="w-2 h-2 bg-slate-900/80 rounded-sm" />
+                            <div className="w-2 h-2 bg-slate-900/80 rounded-sm" />
                           </div>
                         </div>
                         
                         <span className="font-bold text-sm mb-1">{item.name}</span>
                         
                         {isEquipped ? (
-                          <span className="text-xs font-bold text-green-400 flex items-center gap-1">
-                            <Check size={12} /> EQUIPPED
-                          </span>
+                          <span className="text-[10px] font-bold text-green-400 uppercase tracking-wider">Equipped</span>
                         ) : isUnlocked ? (
-                          <span className="text-xs font-bold text-white/70">EQUIP</span>
+                          <span className="text-[10px] font-bold text-white/50 uppercase tracking-wider">Tap to Equip</span>
                         ) : (
-                          <span className={`text-xs font-bold flex items-center gap-1 ${gems >= item.price ? 'text-fuchsia-400' : 'text-red-400'}`}>
+                          <span className={`text-xs font-bold flex items-center gap-1 ${gems >= item.price ? 'text-fuchsia-400' : 'text-red-400/70'}`}>
                             {gems < item.price && <Lock size={10} />}
                             <Gem size={10} className="fill-current" /> {item.price}
                           </span>
                         )}
-                      </button>
+                      </motion.button>
                     );
                   })}
                 </div>
               ) : (
-                <div className="flex flex-col gap-4 w-full">
-                  {SHOP_POWERUPS.map((item) => {
+                <div className="flex flex-col gap-3 w-full">
+                  {SHOP_POWERUPS.map((item, index) => {
                     const count = inventory[item.type];
                     const canAfford = coins >= item.price;
 
                     return (
-                      <div 
+                      <motion.div 
                         key={item.id}
-                        className="flex items-center gap-4 bg-white/5 p-4 rounded-2xl border border-white/10"
+                        initial={{ opacity: 0, x: -20 }} animate={{ opacity: 1, x: 0 }}
+                        transition={{ delay: index * 0.08 }}
+                        className="flex items-center gap-4 glass-card p-4"
                       >
-                        <div className="w-16 h-16 bg-white/10 rounded-xl flex items-center justify-center text-3xl shadow-lg border border-white/5">
+                        <div className="w-14 h-14 glass-card flex items-center justify-center text-2xl flex-shrink-0">
                           {item.icon}
                         </div>
-                        <div className="flex-1">
+                        <div className="flex-1 min-w-0">
                           <div className="flex justify-between items-start">
-                            <h3 className="font-bold text-lg text-white">{item.name}</h3>
-                            <span className="bg-yellow-400/10 text-yellow-400 text-[10px] font-black px-2 py-0.5 rounded border border-yellow-400/20 uppercase">
-                              In Stock: {count}
+                            <h3 className="font-bold text-base text-white">{item.name}</h3>
+                            <span className="bg-yellow-400/10 text-yellow-400 text-[9px] font-black px-2 py-0.5 rounded-full border border-yellow-400/20 uppercase flex-shrink-0">
+                              ×{count}
                             </span>
                           </div>
-                          <p className="text-xs text-white/50 mb-3">{item.description}</p>
+                          <p className="text-[11px] text-white/40 mb-2.5 leading-tight">{item.description}</p>
                           <button
                             onClick={() => {
                               if (coins >= item.price) {
@@ -2388,156 +2916,250 @@ export default function Game() {
                               }
                             }}
                             disabled={!canAfford}
-                            className={`flex items-center justify-center gap-2 w-full py-2.5 rounded-xl font-bold transition-all ${
+                            className={`flex items-center justify-center gap-2 w-full py-2 rounded-xl font-bold text-sm transition-all ${
                               canAfford 
-                                ? 'bg-yellow-400 text-black hover:scale-[1.02] active:scale-[0.98]' 
-                                : 'bg-white/5 text-white/20 cursor-not-allowed'
+                                ? 'bg-gradient-to-r from-yellow-400 to-orange-500 text-black hover:scale-[1.02] active:scale-[0.98] shadow-md shadow-yellow-900/20' 
+                                : 'bg-white/5 text-white/15 cursor-not-allowed'
                             }`}
                           >
-                            BUY FOR {item.price} COINS
+                            {canAfford ? `BUY · ${item.price} 🪙` : `${item.price} 🪙`}
                           </button>
                         </div>
-                      </div>
+                      </motion.div>
                     );
                   })}
                 </div>
               )}
             </div>
-          </div>
+          </motion.div>
         )}
 
         {/* Leaderboard Overlay */}
         {showLeaderboard && (
-          <div className="absolute inset-0 bg-slate-900 flex flex-col p-6 z-50">
-            <div className="flex justify-between items-center mb-8">
-              <h2 className="text-2xl font-black text-white uppercase tracking-widest flex items-center gap-2">
-                <Trophy className="text-yellow-400" />
+          <motion.div
+            initial={{ opacity: 0, y: 30 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 30 }}
+            className="absolute inset-0 flex flex-col p-6 z-50"
+            style={{ background: 'linear-gradient(160deg, #0f0c29 0%, #1a1a3e 50%, #24243e 100%)' }}
+          >
+            <div className="flex justify-between items-center mb-6">
+              <h2 className="text-xl font-black text-white uppercase tracking-wider flex items-center gap-2">
+                <Trophy className="text-yellow-400" size={22} />
                 Top Bouncers
               </h2>
               <button 
                 onClick={() => setShowLeaderboard(false)}
-                className="p-2 bg-white/10 hover:bg-white/20 rounded-full transition-colors"
+                className="p-2.5 glass-card hover:bg-white/15 transition-all"
               >
-                <Home size={20} className="text-white" />
+                <Home size={18} className="text-white/80" />
               </button>
             </div>
 
             <div className="flex-1 overflow-y-auto space-y-2 pr-2 custom-scrollbar">
               {leaderboard.length === 0 ? (
-                <div className="flex flex-col items-center justify-center h-full text-white/20">
-                  <Trophy size={48} className="mb-4 opacity-10" />
+                <div className="flex flex-col items-center justify-center h-full text-white/15">
+                  <Trophy size={48} className="mb-4" />
                   <p className="font-bold uppercase tracking-widest text-sm">No scores yet</p>
                 </div>
               ) : (
                 leaderboard.map((entry, index) => (
-                  <div 
-                    key={entry.id} 
-                    className={`flex items-center justify-between p-3 rounded-xl border ${
+                  <motion.div 
+                    key={entry.id}
+                    initial={{ opacity: 0, x: -20 }} animate={{ opacity: 1, x: 0 }}
+                    transition={{ delay: index * 0.05 }}
+                    className={`flex items-center justify-between p-3 rounded-xl border transition-all ${
+                      index === 0 ? 'bg-yellow-400/10 border-yellow-400/30 shadow-lg shadow-yellow-900/10' :
+                      index === 1 ? 'bg-slate-400/10 border-slate-400/20' :
+                      index === 2 ? 'bg-amber-600/10 border-amber-600/20' :
                       user?.uid === entry.uid 
-                        ? 'bg-indigo-500/20 border-indigo-500/50' 
-                        : 'bg-white/5 border-white/10'
+                        ? 'bg-indigo-500/15 border-indigo-500/40' 
+                        : 'bg-white/5 border-white/8'
                     }`}
                   >
                     <div className="flex items-center gap-3">
-                      <span className={`w-6 text-center font-black ${
-                        index === 0 ? 'text-yellow-400' : 
-                        index === 1 ? 'text-slate-300' : 
-                        index === 2 ? 'text-amber-600' : 'text-white/30'
+                      <div className={`w-7 h-7 rounded-lg flex items-center justify-center font-black text-sm ${
+                        index === 0 ? 'bg-yellow-400/20 text-yellow-400' : 
+                        index === 1 ? 'bg-slate-300/20 text-slate-300' : 
+                        index === 2 ? 'bg-amber-600/20 text-amber-500' : 'bg-white/5 text-white/30'
                       }`}>
-                        {index + 1}
-                      </span>
-                      <span className="font-bold text-white truncate max-w-[150px]">
+                        {index === 0 ? '👑' : index === 1 ? '🥈' : index === 2 ? '🥉' : index + 1}
+                      </div>
+                      <span className="font-bold text-white text-sm truncate max-w-[150px]">
                         {entry.displayName}
-                        {user?.uid === entry.uid && <span className="ml-2 text-[10px] bg-indigo-500 px-1 rounded uppercase">You</span>}
+                        {user?.uid === entry.uid && <span className="ml-2 text-[9px] bg-indigo-500 px-1.5 py-0.5 rounded-full uppercase font-black">You</span>}
                       </span>
                     </div>
-                    <span className="font-black text-white">{entry.score}m</span>
-                  </div>
+                    <span className={`font-black tabular-nums ${
+                      index === 0 ? 'text-yellow-400' : index === 1 ? 'text-slate-300' : index === 2 ? 'text-amber-500' : 'text-white/80'
+                    }`}>{entry.score}<span className="text-xs opacity-50">m</span></span>
+                  </motion.div>
                 ))
               )}
             </div>
 
             {!user && (
-              <div className="mt-6 p-4 bg-yellow-400/10 border border-yellow-400/20 rounded-2xl text-center">
-                <p className="text-xs font-bold text-yellow-400 uppercase tracking-wider mb-2">Sign in to compete!</p>
+              <div className="mt-5 p-4 glass-card text-center bg-yellow-400/5">
+                <p className="text-[10px] font-bold text-yellow-400/80 uppercase tracking-wider mb-2">Sign in to compete!</p>
                 <button
                   onClick={handleLogin}
-                  className="w-full py-2 bg-yellow-400 text-black font-bold text-xs rounded-full hover:bg-yellow-300 transition-colors"
+                  className="w-full py-2.5 bg-gradient-to-r from-yellow-400 to-orange-500 text-black font-bold text-xs rounded-xl hover:scale-[1.02] active:scale-[0.98] transition-all shadow-md"
                 >
                   SIGN IN WITH GOOGLE
                 </button>
               </div>
             )}
-          </div>
+          </motion.div>
         )}
 
         {/* Paused */}
         {gameState === 'PAUSED' && (
-          <div className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center p-6">
-            <h2 className="text-4xl font-black text-white uppercase tracking-widest mb-8">Paused</h2>
-            <button 
-              onClick={() => setGameState('PLAYING')}
-              className="flex items-center justify-center gap-2 w-64 py-4 bg-white text-black font-bold text-xl rounded-full hover:scale-105 active:scale-95 transition-all mb-4"
-            >
-              <Play className="fill-black" />
-              RESUME
-            </button>
-            <button 
-              onClick={() => setGameState('MENU')}
-              className="flex items-center justify-center gap-2 w-64 py-4 bg-white/10 text-white font-bold text-xl rounded-full hover:bg-white/20 active:scale-95 transition-all"
-            >
-              <Home />
-              QUIT
-            </button>
-          </div>
+          <motion.div
+            initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+            className="absolute inset-0 flex flex-col items-center justify-center p-6 z-40"
+            style={{ backdropFilter: 'blur(12px)', background: 'rgba(0,0,0,0.75)' }}
+          >
+            <motion.div initial={{ scale: 0.8 }} animate={{ scale: 1 }} transition={{ type: 'spring', stiffness: 300 }}>
+              <div className="glass-card-strong p-8 flex flex-col items-center">
+                <Pause size={32} className="text-white/40 mb-3" />
+                <h2 className="text-3xl font-black text-white uppercase tracking-wider mb-6">Paused</h2>
+                <button 
+                  onClick={() => setGameState('PLAYING')}
+                  className="flex items-center justify-center gap-2 w-56 py-3.5 bg-gradient-to-r from-orange-500 to-red-600 text-white font-bold text-lg rounded-xl hover:scale-105 active:scale-95 transition-transform mb-3 shadow-lg shadow-orange-900/30"
+                >
+                  <Play className="fill-white" size={20} />
+                  RESUME
+                </button>
+                <button 
+                  onClick={() => setGameState('MENU')}
+                  className="flex items-center justify-center gap-2 w-56 py-3.5 glass-card text-white/70 font-bold text-lg hover:bg-white/10 active:scale-95 transition-all"
+                >
+                  <Home size={18} />
+                  QUIT
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
         )}
 
         {/* Game Over */}
         {gameState === 'GAME_OVER' && (
-          <div className="absolute inset-0 bg-slate-900 flex flex-col items-center justify-center p-6">
-            <h2 className="text-5xl font-black text-red-500 uppercase tracking-tighter mb-2">Game Over</h2>
+          <motion.div
+            initial={{ opacity: 0 }} animate={{ opacity: 1 }}
+            className="absolute inset-0 flex flex-col items-center justify-center p-6"
+            style={{ background: 'linear-gradient(180deg, #1a0a0a 0%, #0f0c29 50%, #1a1a3e 100%)' }}
+          >
+            <motion.h2
+              initial={{ scale: 1.5, opacity: 0 }} animate={{ scale: 1, opacity: 1 }}
+              transition={{ duration: 0.4, ease: 'easeOut' }}
+              className="text-5xl font-black text-transparent bg-clip-text bg-gradient-to-r from-red-500 to-orange-500 uppercase tracking-tighter mb-2"
+            >Game Over</motion.h2>
             
-            <div className="flex flex-col items-center mb-8">
-              <span className="text-white/50 uppercase font-bold text-sm tracking-widest mb-1">Score</span>
-              <span className="text-6xl font-black text-white">{score}m</span>
-            </div>
+            <motion.div
+              initial={{ y: 20, opacity: 0 }} animate={{ y: 0, opacity: 1 }}
+              transition={{ delay: 0.2 }}
+              className="flex flex-col items-center mb-6 glass-card px-10 py-5"
+            >
+              <span className="text-white/40 uppercase font-bold text-[10px] tracking-[0.2em] mb-1">Final Score</span>
+              <span className="text-6xl font-black text-white tabular-nums">{score}<span className="text-2xl text-white/40">m</span></span>
+              <div className="flex gap-4 mt-3">
+                <div className="flex items-center gap-1.5 text-yellow-400 text-xs font-bold">
+                  <div className="w-2.5 h-2.5 rounded-full bg-yellow-400" />
+                  {coins} coins
+                </div>
+                <div className="flex items-center gap-1.5 text-fuchsia-400 text-xs font-bold">
+                  <Gem size={10} className="fill-fuchsia-400/40" />
+                  {gems} gems
+                </div>
+              </div>
+            </motion.div>
 
             {score >= highScore && score > 0 && (
-              <div className="px-4 py-1 bg-yellow-400/20 text-yellow-400 border border-yellow-400/50 rounded-full text-sm font-bold uppercase tracking-wider mb-8 animate-pulse">
-                New High Score!
-              </div>
+              <motion.div
+                initial={{ scale: 0 }} animate={{ scale: 1 }}
+                transition={{ delay: 0.4, type: 'spring', stiffness: 200 }}
+                className="px-5 py-1.5 bg-yellow-400/15 text-yellow-400 border border-yellow-400/40 rounded-full text-sm font-bold uppercase tracking-wider mb-6 animate-glow-pulse flex items-center gap-2"
+              >
+                <Crown size={14} className="fill-yellow-400" /> New High Score!
+              </motion.div>
             )}
 
-            <div className="flex gap-4 mb-4">
+            <motion.div
+              initial={{ y: 20, opacity: 0 }} animate={{ y: 0, opacity: 1 }}
+              transition={{ delay: 0.5 }}
+              className="flex gap-3 mb-3"
+            >
               <button 
                 onClick={initGame}
-                className="flex items-center justify-center gap-2 w-48 py-4 bg-white text-black font-bold text-xl rounded-full hover:scale-105 active:scale-95 transition-all"
+                className="flex items-center justify-center gap-2 w-52 py-3.5 bg-gradient-to-r from-orange-500 to-red-600 text-white font-bold text-lg rounded-xl hover:scale-105 active:scale-95 transition-transform shadow-lg shadow-orange-900/30"
               >
-                <RotateCcw />
-                PLAY
+                <RotateCcw size={18} />
+                PLAY AGAIN
               </button>
               <button 
                 onClick={shareScore}
-                className="flex items-center justify-center w-16 py-4 bg-blue-500 text-white font-bold text-xl rounded-full hover:bg-blue-400 active:scale-95 transition-all"
+                className="flex items-center justify-center w-14 py-3.5 glass-card text-white/70 hover:bg-white/15 active:scale-95 transition-all"
                 title="Share Score"
               >
-                <Share2 />
+                <Share2 size={18} />
               </button>
-            </div>
+            </motion.div>
+
+            {!hasRevived && (
+              <motion.button
+                initial={{ y: 20, opacity: 0 }} animate={{ y: 0, opacity: 1 }}
+                transition={{ delay: 0.55 }}
+                onClick={handleRevive}
+                className="flex items-center justify-center gap-2 w-64 py-3.5 bg-gradient-to-r from-blue-600 to-indigo-700 text-white font-bold text-sm rounded-xl hover:scale-105 active:scale-95 transition-transform mb-3 shadow-lg shadow-blue-900/30 ring-2 ring-blue-400/50"
+              >
+                <Play size={16} className="fill-white" />
+                WATCH AD TO REVIVE
+              </motion.button>
+            )}
             
-            <button 
+            <motion.button
+              initial={{ y: 20, opacity: 0 }} animate={{ y: 0, opacity: 1 }}
+              transition={{ delay: 0.6 }}
               onClick={() => setGameState('MENU')}
-              className="flex items-center justify-center gap-2 w-64 py-4 bg-white/10 text-white font-bold text-xl rounded-full hover:bg-white/20 active:scale-95 transition-all"
+              className="flex items-center justify-center gap-2 w-64 py-3.5 glass-card text-white/60 font-bold text-base hover:bg-white/10 active:scale-95 transition-all"
             >
-              <Home />
+              <Home size={16} />
               MAIN MENU
-            </button>
-          </div>
+            </motion.button>
+          </motion.div>
         )}
 
       </div>
-      <p className="mt-6 text-slate-500 text-sm max-w-[400px] text-center">
-        Use <kbd className="px-2 py-1 bg-slate-800 rounded text-slate-300">Left</kbd> and <kbd className="px-2 py-1 bg-slate-800 rounded text-slate-300">Right</kbd> arrows or tap the sides of the screen to move.
+
+        {/* Real AdSense Overlay */}
+        {isWatchingAd && (
+          <div className="absolute inset-0 z-[100] flex flex-col items-center justify-between bg-slate-950 text-white p-6 rounded-[18px]">
+            <h2 className="text-xl font-black uppercase tracking-wider text-center text-white mt-4">Sponsor Message</h2>
+            
+            <div className="flex-1 w-full bg-black/40 border border-white/10 rounded-xl my-4 overflow-hidden shadow-2xl flex items-center justify-center">
+              <AdUnit />
+            </div>
+
+            <div className="h-16 flex items-center justify-center w-full mb-4">
+              {canCloseAd ? (
+                <motion.button
+                  initial={{ opacity: 0, scale: 0.8 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  onClick={finishRevive}
+                  className="px-6 py-3 bg-gradient-to-r from-blue-600 to-indigo-700 text-white font-bold rounded-xl active:scale-95 transition-all shadow-lg ring-2 ring-blue-500/50"
+                >
+                  CLOSE & REVIVE
+                </motion.button>
+              ) : (
+                <div className="text-sm font-bold text-white/50 animate-pulse flex items-center gap-2">
+                  <Loader2 className="animate-spin" size={16} />
+                  Reward loading...
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+      <p className="mt-6 text-slate-600 text-xs max-w-[400px] text-center tracking-wide">
+        Use <kbd className="px-2 py-0.5 bg-slate-800/80 rounded-md text-slate-400 text-[11px] font-mono border border-slate-700">←</kbd> and <kbd className="px-2 py-0.5 bg-slate-800/80 rounded-md text-slate-400 text-[11px] font-mono border border-slate-700">→</kbd> arrows or tap the sides of the screen to move.
       </p>
     </div>
   );
