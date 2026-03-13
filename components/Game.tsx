@@ -97,15 +97,15 @@ const playSound = (type: 'jump' | 'powerup' | 'break' | 'gameover' | 'coin' | 'e
 };
 
 // --- Game Constants ---
-const CANVAS_WIDTH = 400;
-const CANVAS_HEIGHT = 600;
-const GRAVITY = 0.45;
-const JUMP_FORCE = -11.5;
-const SPRING_FORCE = -19;
-const JETPACK_SPEED = -14;
-const PLAYER_ACCEL = 2.2;
+const CANVAS_WIDTH = 500;
+const CANVAS_HEIGHT = 750;
+const GRAVITY = 0.32;
+const JUMP_FORCE = -10.0;
+const SPRING_FORCE = -16.5;
+const JETPACK_SPEED = -12.5;
+const PLAYER_ACCEL = 1.4;
 const PLAYER_FRICTION = 0.82;
-const MAX_SPEED = 11;
+const MAX_SPEED = 8.5;
 const PLATFORM_WIDTH = 60;
 const PLATFORM_HEIGHT = 15;
 const PLAYER_SIZE = 30;
@@ -181,6 +181,20 @@ const SHOP_COLORS = [
   { id: 'gold', color: '#FFD700', price: 250, name: 'Golden' },
 ];
 
+const SHOP_POWERUPS = [
+  { id: 'jetpack', name: 'Jetpack', price: 50, type: 'JETPACK' as const, icon: '🚀', description: 'Blast upwards for 3 seconds' },
+  { id: 'shield', name: 'Shield', price: 30, type: 'SHIELD' as const, icon: '🛡️', description: 'Protects from one enemy hit' },
+  { id: 'magnet', name: 'Magnet', price: 20, type: 'MAGNET' as const, icon: '🧲', description: 'Attract coins for 5 seconds' },
+  { id: 'spring', name: 'Spring', price: 15, type: 'SPRING' as const, icon: '👟', description: 'Massive bounce on next jump' },
+];
+
+type Inventory = {
+  JETPACK: number;
+  SHIELD: number;
+  MAGNET: number;
+  SPRING: number;
+};
+
 export default function Game() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [gameState, setGameState] = useState<GameState>('MENU');
@@ -192,6 +206,13 @@ export default function Game() {
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [playerColor, setPlayerColor] = useState('#FF9800');
   const [unlockedColors, setUnlockedColors] = useState<string[]>(['orange']);
+  const [inventory, setInventory] = useState<Inventory>({
+    JETPACK: 0,
+    SHIELD: 0,
+    MAGNET: 0,
+    SPRING: 0
+  });
+  const [shopTab, setShopTab] = useState<'SKINS' | 'POWERUPS'>('POWERUPS');
   const soundEnabledRef = useRef(true);
 
   // Firebase State
@@ -201,13 +222,14 @@ export default function Game() {
   const [showLeaderboard, setShowLeaderboard] = useState(false);
   const [touchSide, setTouchSide] = useState<'left' | 'right' | null>(null);
 
-  const syncPurchaseToFirebase = async (newGems: number, newColor: string, newUnlocked: string[]) => {
+  const syncPurchaseToFirebase = async (newGems: number, newColor: string, newUnlocked: string[], newInventory?: Inventory) => {
     if (!user) return;
     try {
       await setDoc(doc(db, 'users', user.uid), {
         gems: newGems,
         playerColor: newColor,
-        unlockedColors: newUnlocked
+        unlockedColors: newUnlocked,
+        inventory: newInventory || inventory
       }, { merge: true });
     } catch (error) {
       console.error("Failed to sync purchase:", error);
@@ -269,6 +291,11 @@ export default function Game() {
           setUnlockedColors(data.unlockedColors);
           localStorage.setItem('skyward_unlocked_colors', JSON.stringify(data.unlockedColors));
         }
+
+        if (data.inventory) {
+          setInventory(data.inventory);
+          localStorage.setItem('skyward_inventory', JSON.stringify(data.inventory));
+        }
       }
     } catch (error) {
       console.error("User sync error:", error);
@@ -318,6 +345,7 @@ export default function Game() {
     const savedGems = localStorage.getItem('skyward_gems');
     const savedColor = localStorage.getItem('skyward_color');
     const savedUnlocked = localStorage.getItem('skyward_unlocked_colors');
+    const savedInventory = localStorage.getItem('skyward_inventory');
 
     requestAnimationFrame(() => {
       if (savedHighScore) setHighScore(parseInt(savedHighScore, 10));
@@ -325,6 +353,7 @@ export default function Game() {
       if (savedGems) setGems(parseInt(savedGems, 10));
       if (savedColor) setPlayerColor(savedColor);
       if (savedUnlocked) setUnlockedColors(JSON.parse(savedUnlocked));
+      if (savedInventory) setInventory(JSON.parse(savedInventory));
     });
   }, []);
 
@@ -356,6 +385,7 @@ export default function Game() {
   const platformIdCounter = useRef(0);
   const animationFrameId = useRef<number>(0);
   const screenShakeRef = useRef({ timer: 0, intensity: 0 });
+  const windForceRef = useRef(0);
 
   // --- Initialization ---
   useEffect(() => {
@@ -398,6 +428,7 @@ export default function Game() {
     particlesRef.current = [];
     platformIdCounter.current = 0;
     screenShakeRef.current = { timer: 0, intensity: 0 };
+    windForceRef.current = 0;
 
     // Initial platforms
     for (let i = 0; i < 15; i++) {
@@ -419,55 +450,83 @@ export default function Game() {
     setGameState('PLAYING');
   };
 
-  const generatePlatform = (y: number) => {
+  const generatePlatform = (y: number, customWidth?: number, customType?: typeof PLATFORM_TYPES[number], customX?: number): typeof PLATFORM_TYPES[number] => {
     const currentScore = scoreRef.current;
-    let type: 'STATIC' | 'MOVING' | 'FRAGILE' | 'FAKE' | 'CRUMBLING' | 'BOUNCY' = 'STATIC';
+    let type: typeof PLATFORM_TYPES[number] = customType || 'STATIC';
     let vx = 0;
 
-    // Level progression logic
-    const level2 = currentScore > 1000;
-    const level3 = currentScore > 2500;
-    const level4 = currentScore > 5000;
-    const level5 = currentScore > 8000;
-
-    const rand = Math.random();
-    if (level5) {
-      if (rand < 0.20) type = 'MOVING';
-      else if (rand < 0.40) type = 'CRUMBLING';
-      else if (rand < 0.60) type = 'FAKE';
-      else if (rand < 0.75) type = 'FRAGILE';
-      else if (rand < 0.85) type = 'BOUNCY';
-    } else if (level4) {
-      if (rand < 0.15) type = 'MOVING';
-      else if (rand < 0.30) type = 'CRUMBLING';
-      else if (rand < 0.40) type = 'FAKE';
-      else if (rand < 0.50) type = 'FRAGILE';
-      else if (rand < 0.65) type = 'BOUNCY';
-    } else if (level3) {
-      if (rand < 0.15) type = 'MOVING';
-      else if (rand < 0.25) type = 'CRUMBLING';
-      else if (rand < 0.30) type = 'FAKE';
-      else if (rand < 0.35) type = 'FRAGILE';
-      else if (rand < 0.45) type = 'BOUNCY';
-    } else if (level2) {
-      if (rand < 0.10) type = 'MOVING';
-      else if (rand < 0.15) type = 'CRUMBLING';
-      else if (rand < 0.20) type = 'BOUNCY';
-    } else {
-      if (rand < 0.05) type = 'MOVING';
+    if (!customType) {
+      // Level progression logic (0-1000m, 1000-2500m, etc)
+      const rand = Math.random();
+      if (currentScore > 8000) {
+        if (rand < 0.20) type = 'MOVING';
+        else if (rand < 0.40) type = 'CRUMBLING';
+        else if (rand < 0.60) type = 'FAKE';
+        else if (rand < 0.75) type = 'FRAGILE';
+        else if (rand < 0.85) type = 'BOUNCY';
+      } else if (currentScore > 5000) {
+        if (rand < 0.15) type = 'MOVING';
+        else if (rand < 0.30) type = 'CRUMBLING';
+        else if (rand < 0.40) type = 'FAKE';
+        else if (rand < 0.50) type = 'FRAGILE';
+        else if (rand < 0.65) type = 'BOUNCY';
+      } else if (currentScore > 2500) {
+        if (rand < 0.15) type = 'MOVING';
+        else if (rand < 0.25) type = 'CRUMBLING';
+        else if (rand < 0.30) type = 'FAKE';
+        else if (rand < 0.35) type = 'FRAGILE';
+        else if (rand < 0.45) type = 'BOUNCY';
+      } else if (currentScore > 1000) {
+        if (rand < 0.10) type = 'MOVING';
+        else if (rand < 0.15) type = 'CRUMBLING';
+        else if (rand < 0.20) type = 'BOUNCY';
+      } else {
+        if (rand < 0.05) type = 'MOVING';
+      }
     }
 
     if (type === 'MOVING') {
       vx = (Math.random() * 2 + 1) * (Math.random() > 0.5 ? 1 : -1);
-      if (level3) vx *= 1.5;
-      if (level5) vx *= 1.5;
+      if (currentScore > 2500) vx *= 1.5;
+      if (currentScore > 8000) vx *= 1.5;
+    }
+
+    // Dynamic width
+    const pWidth = customWidth || (PLATFORM_WIDTH + (Math.random() * 40 - 20));
+    
+    // Attempt to find a non-overlapping X position
+    let x = customX !== undefined ? customX : Math.random() * (CANVAS_WIDTH - pWidth);
+    
+    // Anti-collision check: try up to 10 times to find a clear spot if not a custom fixed position
+    if (customX === undefined) {
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const hasOverlap = platformsRef.current.some(p => {
+          // Check for vertical proximity (within 35 pixels)
+          const verticalOverlap = Math.abs(p.y - y) < 35;
+          if (!verticalOverlap) return false;
+          
+          // Check for horizontal overlap with extra clearance (20px)
+          const margin = 20;
+          const horizontalOverlap = (x < p.x + p.width + margin) && (x + pWidth + margin > p.x);
+          
+          // Special case: if either platform is MOVING, they shouldn't share a lane
+          if (type === 'MOVING' || p.type === 'MOVING') {
+            return verticalOverlap; // If vertical overlap, we reject it to avoid lane sharing
+          }
+          
+          return horizontalOverlap;
+        });
+        
+        if (!hasOverlap) break;
+        x = Math.random() * (CANVAS_WIDTH - pWidth);
+      }
     }
 
     const platform: Platform = {
       id: platformIdCounter.current++,
-      x: Math.random() * (CANVAS_WIDTH - PLATFORM_WIDTH),
-      y: y,
-      width: PLATFORM_WIDTH,
+      x,
+      y,
+      width: pWidth,
       height: PLATFORM_HEIGHT,
       type,
       vx,
@@ -477,7 +536,7 @@ export default function Game() {
     };
 
     platformsRef.current.push(platform);
-    lastPlatformYRef.current = y;
+    lastPlatformYRef.current = Math.min(lastPlatformYRef.current, y);
 
     // Generate Power-ups or Enemies
     if (Math.random() < 0.12 && type === 'STATIC') {
@@ -499,9 +558,9 @@ export default function Game() {
     } else if (Math.random() < 0.05 && type === 'STATIC' && currentScore > 500) {
       let eType: 'STATIC' | 'MOVING' | 'CHASING' = 'STATIC';
       let eVx = 0;
-      if (level5 && Math.random() < 0.4) {
+      if (currentScore > 8000 && Math.random() < 0.4) {
         eType = 'CHASING';
-      } else if (level3 && Math.random() < 0.5) {
+      } else if (currentScore > 2500 && Math.random() < 0.5) {
         eType = 'MOVING';
         eVx = (Math.random() * 2 + 1) * (Math.random() > 0.5 ? 1 : -1);
       }
@@ -517,7 +576,55 @@ export default function Game() {
         vx: eVx,
       });
     }
+
+    return type;
   };
+
+  const lastSpawnedTypeRef = useRef<typeof PLATFORM_TYPES[number]>('STATIC');
+
+  const spawnPattern = (baseY: number) => {
+    const rand = Math.random();
+    const isLastRisky = lastSpawnedTypeRef.current === 'FRAGILE' || lastSpawnedTypeRef.current === 'CRUMBLING';
+    
+    // If the last platform was risky, we enforce a safety gap and a STATIC type next
+    if (isLastRisky) {
+      const gap = 55 + Math.random() * 15; // Small safe gap
+      lastSpawnedTypeRef.current = generatePlatform(baseY - gap, PLATFORM_WIDTH, 'STATIC');
+      return gap;
+    }
+
+    if (rand < 0.2 && scoreRef.current > 500) {
+      // STAIRS pattern
+      const steps = 3 + Math.floor(Math.random() * 2);
+      const dir = Math.random() > 0.5 ? 1 : -1;
+      const xStart = dir === 1 ? 50 : CANVAS_WIDTH - 110;
+      for (let i = 0; i < steps; i++) {
+        generatePlatform(baseY - i * 85, 50, 'STATIC', xStart + i * 60 * dir);
+      }
+      lastSpawnedTypeRef.current = 'STATIC';
+      return steps * 85;
+    } else if (rand < 0.35 && scoreRef.current > 1500) {
+      // CLUSTER pattern
+      const spacing = 140 + Math.random() * 60;
+      const xStart = Math.random() * (CANVAS_WIDTH - spacing - 60);
+      generatePlatform(baseY, 50, 'STATIC', xStart);
+      lastSpawnedTypeRef.current = generatePlatform(baseY - 25, 50, 'STATIC', xStart + spacing);
+      return 100;
+    } else if (rand < 0.45 && scoreRef.current > 3000) {
+      // DOUBLE TROUBLE
+      generatePlatform(baseY, 60, 'MOVING', 50);
+      lastSpawnedTypeRef.current = generatePlatform(baseY - 140, 60, 'MOVING', CANVAS_WIDTH - 110);
+      return 160;
+    } else {
+      // Default single platform
+      const baseGap = 60 + Math.min(scoreRef.current / 120, 65);
+      const gap = baseGap + Math.random() * 40 - 10;
+      lastSpawnedTypeRef.current = generatePlatform(baseY - gap);
+      return gap;
+    }
+  };
+
+  const PLATFORM_TYPES = ['STATIC', 'MOVING', 'FRAGILE', 'FAKE', 'CRUMBLING', 'BOUNCY'] as const;
 
   // --- Main Game Loop ---
   useEffect(() => {
@@ -591,17 +698,17 @@ export default function Game() {
       // Stop completely if very slow
       if (Math.abs(player.vx) < 0.1) player.vx = 0;
 
-      // Wind effect in level 4 and 5
-      if (level >= 4) {
-        const windForce = Math.sin(performance.now() / 2000) * 0.5;
-        player.vx += windForce;
+      // Update wind force (active from level 3, 2500+ points)
+      if (level >= 3) {
+        windForceRef.current = Math.sin(performance.now() / 2000) * 0.5;
+        player.vx += windForceRef.current;
         
-        // Spawn wind particles
-        if (Math.random() < 0.1) {
+        // Spawn wind particles if wind is strong
+        if (Math.abs(windForceRef.current) > 0.1 && Math.random() < 0.1) {
           particlesRef.current.push({
-            x: windForce > 0 ? 0 : CANVAS_WIDTH,
+            x: windForceRef.current > 0 ? 0 : CANVAS_WIDTH,
             y: cameraYRef.current + Math.random() * CANVAS_HEIGHT,
-            vx: windForce * 10 + (Math.random() * 2 - 1),
+            vx: windForceRef.current * 10 + (Math.random() * 2 - 1),
             vy: 0,
             life: 1,
             maxLife: 1,
@@ -609,6 +716,8 @@ export default function Game() {
             size: Math.random() * 2 + 1,
           });
         }
+      } else {
+        windForceRef.current = 0;
       }
 
       // Physics
@@ -678,9 +787,17 @@ export default function Game() {
         screenShakeRef.current.timer -= dt;
       }
 
-      // Screen wrap
-      if (player.x > CANVAS_WIDTH) player.x = -player.width;
-      if (player.x + player.width < 0) player.x = CANVAS_WIDTH;
+      // Screen wrap with visual effects
+      if (player.x > CANVAS_WIDTH) {
+        player.x = -player.width;
+        spawnParticles(0, player.y + player.height/2, playerColor, 10, 3);
+        spawnParticles(CANVAS_WIDTH, player.y + player.height/2, playerColor, 10, 3);
+      }
+      if (player.x + player.width < 0) {
+        player.x = CANVAS_WIDTH;
+        spawnParticles(CANVAS_WIDTH, player.y + player.height/2, playerColor, 10, 3);
+        spawnParticles(0, player.y + player.height/2, playerColor, 10, 3);
+      }
 
       // Camera follow
       if (player.y < cameraYRef.current + CANVAS_HEIGHT / 2) {
@@ -698,10 +815,7 @@ export default function Game() {
 
       // Generate new platforms
       while (lastPlatformYRef.current > cameraYRef.current - 100) {
-        // Smoothly increase gap based on score, cap at 125 to ensure reachability
-        const baseGap = 60 + Math.min(scoreRef.current / 120, 65);
-        const gap = baseGap + Math.random() * 20;
-        generatePlatform(lastPlatformYRef.current - gap);
+        spawnPattern(lastPlatformYRef.current);
       }
 
       // Cleanup offscreen objects
@@ -733,7 +847,9 @@ export default function Game() {
         if (p.type === 'FAKE') {
           // Fake platforms fade out when player is near
           if (Math.abs(player.y - p.y) < 200) {
-            p.opacity -= 0.01;
+            // Slower fading at higher scores (>= 6000) for better balance
+            const fadeSpeed = scoreRef.current >= 6000 ? 0.005 : 0.01;
+            p.opacity -= fadeSpeed;
             if (p.opacity <= 0) p.broken = true;
           }
         }
@@ -749,7 +865,7 @@ export default function Game() {
           ) {
             if (p.type === 'FRAGILE') {
               p.broken = true;
-              player.vy = JUMP_FORCE * 0.5; // Weak jump
+              player.vy = JUMP_FORCE * 0.65; // Improved from 0.5
               player.stretch = 1.3;
               player.squash = 0.8;
               playSound('break', soundEnabledRef.current);
@@ -1072,6 +1188,31 @@ export default function Game() {
         }
       }
 
+      // Draw Wind Effect Overlay (Level 3+)
+      if (level >= 3) {
+        const windForce = windForceRef.current;
+        const absWind = Math.abs(windForce);
+        if (absWind > 0.05) {
+          ctx.save();
+          ctx.strokeStyle = `rgba(255, 255, 255, ${absWind * 0.4})`;
+          ctx.lineWidth = 1;
+          const time = performance.now() * 0.002;
+          const direction = Math.sign(windForce);
+          
+          for (let i = 0; i < 15; i++) {
+            const y = (i * 40 + time * 10) % CANVAS_HEIGHT;
+            const xOffset = (time * 500 * direction + i * 100) % CANVAS_WIDTH;
+            const x = xOffset < 0 ? xOffset + CANVAS_WIDTH : xOffset;
+            
+            ctx.beginPath();
+            ctx.moveTo(x, y);
+            ctx.lineTo(x + 40 * direction, y);
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+      }
+
       // Draw stars for night and space
       if (level >= 3) {
         // Draw deep space nebula effect for level 5
@@ -1200,42 +1341,142 @@ export default function Game() {
         else if (p.type === 'COIN') pColor = '#FFD700';
         else if (p.type === 'GEM') pColor = '#E040FB';
 
-        const scale = p.scale || 1;
+        const scale = (p.scale || 1);
+        const bobbing = Math.sin(performance.now() / 300 + p.id) * 3;
+        
         ctx.save();
-        ctx.translate(p.x + 10, p.y + 10);
+        ctx.translate(p.x + 10, p.y + 10 + bobbing);
         ctx.scale(scale, scale);
         ctx.translate(-(p.x + 10), -(p.y + 10));
 
-        ctx.shadowBlur = 15 + Math.sin(performance.now() / 150) * 5;
+        ctx.shadowBlur = 10 + Math.sin(performance.now() / 150) * 5;
         ctx.shadowColor = pColor;
 
         if (p.type === 'GEM') {
-          // Draw Diamond shape for Gem
-          ctx.fillStyle = '#E040FB';
+          // Draw Faceted Diamond
+          ctx.fillStyle = pColor;
           ctx.beginPath();
           ctx.moveTo(p.x + 10, p.y);
           ctx.lineTo(p.x + 20, p.y + 10);
           ctx.lineTo(p.x + 10, p.y + 20);
           ctx.lineTo(p.x, p.y + 10);
           ctx.fill();
-          ctx.closePath();
-          // Inner highlight
+          
+          // Facet lines
+          ctx.strokeStyle = 'rgba(255,255,255,0.4)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(p.x + 10, p.y); ctx.lineTo(p.x + 10, p.y + 20);
+          ctx.moveTo(p.x, p.y + 10); ctx.lineTo(p.x + 20, p.y + 10);
+          ctx.stroke();
+
+          // Top highlight
           ctx.fillStyle = '#F3E5F5';
           ctx.beginPath();
-          ctx.moveTo(p.x + 10, p.y + 4);
-          ctx.lineTo(p.x + 16, p.y + 10);
-          ctx.lineTo(p.x + 10, p.y + 16);
-          ctx.lineTo(p.x + 4, p.y + 10);
+          ctx.moveTo(p.x + 10, p.y + 3);
+          ctx.lineTo(p.x + 14, p.y + 10);
+          ctx.lineTo(p.x + 10, p.y + 13);
+          ctx.lineTo(p.x + 6, p.y + 10);
           ctx.fill();
-          ctx.closePath();
-        } else {
+        } else if (p.type === 'COIN') {
+          // Shiny Coin
           ctx.beginPath();
           ctx.arc(p.x + 10, p.y + 10, 10, 0, Math.PI * 2);
-          ctx.fillStyle = pColor;
+          ctx.fillStyle = '#FFD700';
           ctx.fill();
-          ctx.closePath();
+          ctx.strokeStyle = '#B8860B';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          
+          // Inner detail
+          ctx.font = 'bold 12px Arial';
+          ctx.fillStyle = '#B8860B';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('$', p.x + 10, p.y + 10);
+          
+          // Shine
+          ctx.fillStyle = 'rgba(255,255,255,0.6)';
+          ctx.beginPath();
+          ctx.ellipse(p.x + 7, p.y + 7, 3, 1.5, -Math.PI/4, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (p.type === 'SPRING') {
+          // Coiled Spring
+          ctx.strokeStyle = '#9E9E9E';
+          ctx.lineWidth = 3;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(p.x + 4, p.y + 18);
+          ctx.lineTo(p.x + 16, p.y + 14);
+          ctx.lineTo(p.x + 4, p.y + 10);
+          ctx.lineTo(p.x + 16, p.y + 6);
+          ctx.lineTo(p.x + 4, p.y + 2);
+          ctx.stroke();
+          // Top plate
+          ctx.fillStyle = '#757575';
+          ctx.fillRect(p.x + 2, p.y, 16, 4);
+        } else if (p.type === 'MAGNET') {
+          // U-Magnet
+          ctx.lineWidth = 6;
+          ctx.lineCap = 'butt';
+          // Red side
+          ctx.strokeStyle = '#F44336';
+          ctx.beginPath();
+          ctx.moveTo(p.x + 4, p.y + 5);
+          ctx.lineTo(p.x + 4, p.y + 12);
+          ctx.arc(p.x + 10, p.y + 12, 6, Math.PI, Math.PI * 0.5, true);
+          ctx.stroke();
+          // Blue side
+          ctx.strokeStyle = '#2196F3';
+          ctx.beginPath();
+          ctx.moveTo(p.x + 16, p.y + 5);
+          ctx.lineTo(p.x + 16, p.y + 12);
+          ctx.arc(p.x + 10, p.y + 12, 6, 0, Math.PI * 0.5, false);
+          ctx.stroke();
+          // Tips
+          ctx.fillStyle = '#E0E0E0';
+          ctx.fillRect(p.x + 1, p.y + 2, 6, 3);
+          ctx.fillRect(p.x + 13, p.y + 2, 6, 3);
+        } else if (p.type === 'SHIELD') {
+          // Shield Icon
+          ctx.fillStyle = '#00BCD4';
+          ctx.beginPath();
+          ctx.moveTo(p.x + 10, p.y);
+          ctx.lineTo(p.x + 18, p.y + 4);
+          ctx.lineTo(p.x + 18, p.y + 12);
+          ctx.quadraticCurveTo(p.x + 18, p.y + 20, p.x + 10, p.y + 22);
+          ctx.quadraticCurveTo(p.x + 2, p.y + 20, p.x + 2, p.y + 12);
+          ctx.lineTo(p.x + 2, p.y + 4);
+          ctx.fill();
+          // Border
+          ctx.strokeStyle = '#00838F';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          // Glow center
+          ctx.fillStyle = '#B2EBF2';
+          ctx.beginPath();
+          ctx.arc(p.x + 10, p.y + 10, 3, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (p.type === 'JETPACK') {
+          // Rocket Pack
+          ctx.fillStyle = '#616161';
+          // Two cylinders
+          ctx.fillRect(p.x + 2, p.y + 4, 6, 14);
+          ctx.fillRect(p.x + 12, p.y + 4, 6, 14);
+          // Connector
+          ctx.fillRect(p.x + 8, p.y + 8, 4, 6);
+          // Rocket cones
+          ctx.fillStyle = '#FF5722';
+          ctx.beginPath();
+          ctx.moveTo(p.x + 2, p.y + 4); ctx.lineTo(p.x + 5, p.y); ctx.lineTo(p.x + 8, p.y + 4); ctx.fill();
+          ctx.beginPath();
+          ctx.moveTo(p.x + 12, p.y + 4); ctx.lineTo(p.x + 15, p.y); ctx.lineTo(p.x + 18, p.y + 4); ctx.fill();
+          // Little nozzle sparks
+          ctx.fillStyle = '#FFC107';
+          ctx.fillRect(p.x + 3, p.y + 18, 4, 2);
+          ctx.fillRect(p.x + 13, p.y + 18, 4, 2);
         }
-        
+
         ctx.shadowBlur = 0;
         ctx.restore();
       });
@@ -1525,7 +1766,7 @@ export default function Game() {
 
   return (
     <div className="flex flex-col items-center justify-center min-h-screen bg-slate-900 text-slate-100 font-sans select-none p-4">
-      <div className="relative w-full max-w-[400px] aspect-[2/3] bg-black rounded-xl overflow-hidden shadow-2xl shadow-indigo-500/20 ring-1 ring-white/10">
+      <div className="relative w-full max-w-[500px] aspect-[2/3] bg-black rounded-xl overflow-hidden shadow-2xl shadow-indigo-500/20 ring-1 ring-white/10">
         
         {/* Game Canvas */}
         <canvas
@@ -1582,6 +1823,69 @@ export default function Game() {
                 <Pause size={20} className="text-white" />
               </button>
             </div>
+          </div>
+        )}
+
+        {/* In-Game Action Bar - Moved to vertical sidebar on the right */}
+        {gameState === 'PLAYING' && (
+          <div className="absolute right-4 top-1/2 -translate-y-1/2 flex flex-col gap-3 pointer-events-auto bg-black/40 p-2.5 rounded-2xl backdrop-blur-md border border-white/10 shadow-2xl z-20">
+            {SHOP_POWERUPS.map((item) => {
+              const count = inventory[item.type];
+              const isActive = (item.type === 'SHIELD' && playerRef.current.hasShield) || 
+                                (item.type === 'JETPACK' && playerRef.current.jetpackTimer > 0) ||
+                                (item.type === 'MAGNET' && playerRef.current.magnetTimer > 0);
+
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => {
+                    if (count > 0 && !isActive) {
+                      const newInventory = { ...inventory, [item.type]: count - 1 };
+                      setInventory(newInventory);
+                      localStorage.setItem('skyward_inventory', JSON.stringify(newInventory));
+                      if (user) syncPurchaseToFirebase(gems, playerColor, unlockedColors, newInventory);
+                      
+                      // Apply Effect
+                      const player = playerRef.current;
+                      if (item.type === 'JETPACK') player.jetpackTimer = 3;
+                      else if (item.type === 'SHIELD') player.hasShield = true;
+                      else if (item.type === 'MAGNET') player.magnetTimer = 5;
+                      else if (item.type === 'SPRING') player.vy = SPRING_FORCE;
+
+                      playSound('powerup', soundEnabledRef.current);
+                      
+                      // Activation Particles
+                      for (let i = 0; i < 20; i++) {
+                        particlesRef.current.push({
+                          x: player.x + player.width/2,
+                          y: player.y + player.height/2,
+                          vx: (Math.random() - 0.5) * 10,
+                          vy: (Math.random() - 0.5) * 10,
+                          life: 0.5 + Math.random() * 0.5,
+                          maxLife: 1,
+                          color: item.type === 'JETPACK' ? '#FF5722' : item.type === 'SHIELD' ? '#00BCD4' : item.type === 'MAGNET' ? '#9C27B0' : '#FFEB3B',
+                          size: Math.random() * 5 + 2,
+                        });
+                      }
+                    }
+                  }}
+                  className={`relative w-11 h-11 rounded-xl flex items-center justify-center text-xl transition-all ${
+                    count > 0 
+                      ? isActive 
+                        ? 'bg-white text-black scale-90 ring-2 ring-white/50' 
+                        : 'bg-white/10 hover:bg-white/20 active:scale-90 border border-white/20'
+                      : 'bg-black/40 opacity-30 cursor-not-allowed grayscale'
+                  }`}
+                >
+                  {item.icon}
+                  {count > 0 && (
+                    <span className="absolute -top-1 -left-1 bg-yellow-400 text-black text-[9px] font-black min-w-[18px] h-[18px] rounded-full flex items-center justify-center border-2 border-slate-900 shadow-lg px-0.5">
+                      {count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
         )}
 
@@ -1688,90 +1992,159 @@ export default function Game() {
           </div>
         )}
 
-        {/* Shop Menu */}
         {gameState === 'SHOP' && (
-          <div className="absolute inset-0 bg-slate-900/95 flex flex-col items-center p-6 backdrop-blur-md overflow-y-auto">
-            <div className="w-full flex justify-between items-center mb-8 mt-4">
+          <div className="absolute inset-0 bg-slate-900/95 flex flex-col items-center p-6 backdrop-blur-md overflow-hidden">
+            <div className="w-full flex justify-between items-center mb-6 mt-4">
               <button 
                 onClick={() => setGameState('MENU')}
                 className="p-2 bg-white/10 hover:bg-white/20 rounded-full transition-colors"
               >
                 <Home size={24} className="text-white" />
               </button>
-              <div className="flex items-center gap-2 text-fuchsia-400 font-bold text-xl bg-fuchsia-900/30 px-4 py-2 rounded-full border border-fuchsia-500/30">
-                <Gem size={20} className="fill-fuchsia-400/50" />
-                {gems}
+              <div className="flex gap-2">
+                <div className="flex items-center gap-2 text-yellow-400 font-bold bg-yellow-900/30 px-3 py-1.5 rounded-full border border-yellow-500/30">
+                  <div className="w-4 h-4 rounded-full bg-yellow-400 border border-yellow-600" />
+                  {coins}
+                </div>
+                <div className="flex items-center gap-2 text-fuchsia-400 font-bold bg-fuchsia-900/30 px-3 py-1.5 rounded-full border border-fuchsia-500/30">
+                  <Gem size={18} className="fill-fuchsia-400/50" />
+                  {gems}
+                </div>
               </div>
             </div>
 
-            <h2 className="text-3xl font-black text-white uppercase tracking-widest mb-6">Customize</h2>
+            {/* Shop Tabs */}
+            <div className="flex w-full mb-6 bg-white/5 p-1 rounded-xl border border-white/10">
+              <button 
+                onClick={() => setShopTab('POWERUPS')}
+                className={`flex-1 py-3 font-bold rounded-lg transition-all ${shopTab === 'POWERUPS' ? 'bg-white text-black' : 'text-white/50 hover:text-white'}`}
+              >
+                POWER-UPS
+              </button>
+              <button 
+                onClick={() => setShopTab('SKINS')}
+                className={`flex-1 py-3 font-bold rounded-lg transition-all ${shopTab === 'SKINS' ? 'bg-white text-black' : 'text-white/50 hover:text-white'}`}
+              >
+                SKINS
+              </button>
+            </div>
 
-            <div className="grid grid-cols-2 gap-4 w-full max-w-sm pb-8">
-              {SHOP_COLORS.map((item) => {
-                const isUnlocked = unlockedColors.includes(item.id);
-                const isEquipped = playerColor === item.color;
+            <div className="w-full flex-1 overflow-y-auto pr-2 custom-scrollbar pb-8">
+              {shopTab === 'SKINS' ? (
+                <div className="grid grid-cols-2 gap-4 w-full">
+                  {SHOP_COLORS.map((item) => {
+                    const isUnlocked = unlockedColors.includes(item.id);
+                    const isEquipped = playerColor === item.color;
 
-                return (
-                  <button
-                    key={item.id}
-                    onClick={() => {
-                      if (isUnlocked) {
-                        setPlayerColor(item.color);
-                        localStorage.setItem('skyward_color', item.color);
-                        if (user) syncPurchaseToFirebase(gems, item.color, unlockedColors);
-                      } else if (gems >= item.price) {
-                        const newGems = gems - item.price;
-                        const newUnlocked = [...unlockedColors, item.id];
-                        setGems(newGems);
-                        setUnlockedColors(newUnlocked);
-                        setPlayerColor(item.color);
-                        localStorage.setItem('skyward_gems', newGems.toString());
-                        localStorage.setItem('skyward_unlocked_colors', JSON.stringify(newUnlocked));
-                        localStorage.setItem('skyward_color', item.color);
-                        if (user) syncPurchaseToFirebase(newGems, item.color, newUnlocked);
-                      }
-                    }}
-                    disabled={!isUnlocked && gems < item.price}
-                    className={`relative flex flex-col items-center p-4 rounded-2xl border-2 transition-all ${
-                      isEquipped 
-                        ? 'border-white bg-white/10' 
-                        : isUnlocked 
-                          ? 'border-white/20 bg-white/5 hover:border-white/50' 
-                          : gems >= item.price
-                            ? 'border-fuchsia-500/50 bg-fuchsia-900/20 hover:border-fuchsia-400'
-                            : 'border-white/5 bg-black/50 opacity-50 cursor-not-allowed'
-                    }`}
-                  >
-                    <div 
-                      className="w-12 h-12 rounded-lg mb-3 shadow-inner"
-                      style={{ backgroundColor: item.color }}
-                    >
-                      {/* Eyes to show it's the player */}
-                      <div className="flex gap-2 justify-center mt-2">
-                        <div className="w-2 h-2 bg-slate-800" />
-                        <div className="w-2 h-2 bg-slate-800" />
+                    return (
+                      <button
+                        key={item.id}
+                        onClick={() => {
+                          if (isUnlocked) {
+                            setPlayerColor(item.color);
+                            localStorage.setItem('skyward_color', item.color);
+                            if (user) syncPurchaseToFirebase(gems, item.color, unlockedColors);
+                          } else if (gems >= item.price) {
+                            const newGems = gems - item.price;
+                            const newUnlocked = [...unlockedColors, item.id];
+                            setGems(newGems);
+                            setUnlockedColors(newUnlocked);
+                            setPlayerColor(item.color);
+                            localStorage.setItem('skyward_gems', newGems.toString());
+                            localStorage.setItem('skyward_unlocked_colors', JSON.stringify(newUnlocked));
+                            localStorage.setItem('skyward_color', item.color);
+                            if (user) syncPurchaseToFirebase(newGems, item.color, newUnlocked);
+                          }
+                        }}
+                        disabled={!isUnlocked && gems < item.price}
+                        className={`relative flex flex-col items-center p-4 rounded-2xl border-2 transition-all ${
+                          isEquipped 
+                            ? 'border-white bg-white/10' 
+                            : isUnlocked 
+                              ? 'border-white/20 bg-white/5 hover:border-white/50' 
+                              : gems >= item.price
+                                ? 'border-fuchsia-500/50 bg-fuchsia-900/20 hover:border-fuchsia-400'
+                                : 'border-white/5 bg-black/50 opacity-50 cursor-not-allowed'
+                        }`}
+                      >
+                        <div 
+                          className="w-12 h-12 rounded-lg mb-3 shadow-inner"
+                          style={{ backgroundColor: item.color }}
+                        >
+                          <div className="flex gap-2 justify-center mt-2">
+                            <div className="w-2 h-2 bg-slate-800" />
+                            <div className="w-2 h-2 bg-slate-800" />
+                          </div>
+                        </div>
+                        
+                        <span className="font-bold text-sm mb-1">{item.name}</span>
+                        
+                        {isEquipped ? (
+                          <span className="text-xs font-bold text-green-400 flex items-center gap-1">
+                            <Check size={12} /> EQUIPPED
+                          </span>
+                        ) : isUnlocked ? (
+                          <span className="text-xs font-bold text-white/70">EQUIP</span>
+                        ) : (
+                          <span className={`text-xs font-bold flex items-center gap-1 ${gems >= item.price ? 'text-fuchsia-400' : 'text-red-400'}`}>
+                            {gems < item.price && <Lock size={10} />}
+                            <Gem size={10} className="fill-current" /> {item.price}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="flex flex-col gap-4 w-full">
+                  {SHOP_POWERUPS.map((item) => {
+                    const count = inventory[item.type];
+                    const canAfford = coins >= item.price;
+
+                    return (
+                      <div 
+                        key={item.id}
+                        className="flex items-center gap-4 bg-white/5 p-4 rounded-2xl border border-white/10"
+                      >
+                        <div className="w-16 h-16 bg-white/10 rounded-xl flex items-center justify-center text-3xl shadow-lg border border-white/5">
+                          {item.icon}
+                        </div>
+                        <div className="flex-1">
+                          <div className="flex justify-between items-start">
+                            <h3 className="font-bold text-lg text-white">{item.name}</h3>
+                            <span className="bg-yellow-400/10 text-yellow-400 text-[10px] font-black px-2 py-0.5 rounded border border-yellow-400/20 uppercase">
+                              In Stock: {count}
+                            </span>
+                          </div>
+                          <p className="text-xs text-white/50 mb-3">{item.description}</p>
+                          <button
+                            onClick={() => {
+                              if (coins >= item.price) {
+                                const newCoins = coins - item.price;
+                                const newInventory = { ...inventory, [item.type]: count + 1 };
+                                setCoins(newCoins);
+                                setInventory(newInventory);
+                                localStorage.setItem('skyward_coins', newCoins.toString());
+                                localStorage.setItem('skyward_inventory', JSON.stringify(newInventory));
+                                if (user) syncPurchaseToFirebase(gems, playerColor, unlockedColors, newInventory);
+                                playSound('coin', soundEnabledRef.current);
+                              }
+                            }}
+                            disabled={!canAfford}
+                            className={`flex items-center justify-center gap-2 w-full py-2.5 rounded-xl font-bold transition-all ${
+                              canAfford 
+                                ? 'bg-yellow-400 text-black hover:scale-[1.02] active:scale-[0.98]' 
+                                : 'bg-white/5 text-white/20 cursor-not-allowed'
+                            }`}
+                          >
+                            BUY FOR {item.price} COINS
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                    
-                    <span className="font-bold text-sm mb-1">{item.name}</span>
-                    
-                    {isEquipped ? (
-                      <span className="text-xs font-bold text-green-400 flex items-center gap-1">
-                        <Check size={12} /> EQUIPPED
-                      </span>
-                    ) : isUnlocked ? (
-                      <span className="text-xs font-bold text-white/70">
-                        EQUIP
-                      </span>
-                    ) : (
-                      <span className={`text-xs font-bold flex items-center gap-1 ${gems >= item.price ? 'text-fuchsia-400' : 'text-red-400'}`}>
-                        {gems < item.price && <Lock size={10} />}
-                        <Gem size={10} className="fill-current" /> {item.price}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
         )}
