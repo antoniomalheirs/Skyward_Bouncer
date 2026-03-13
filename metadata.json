@@ -1,0 +1,5 @@
+{
+  "name": "Skyward Bouncer",
+  "description": "A 2D vertical infinite jumping arcade game where you bounce on platforms to reach the highest score.",
+  "requestFramePermissions": []
+}

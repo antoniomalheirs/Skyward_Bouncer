@@ -1,0 +1,40 @@
+{
+  "entities": {
+    "LeaderboardEntry": {
+      "title": "Leaderboard Entry",
+      "description": "A single entry in the global high score leaderboard.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "The user's unique ID." },
+        "displayName": { "type": "string", "description": "The user's display name." },
+        "score": { "type": "integer", "description": "The high score achieved." },
+        "timestamp": { "type": "string", "format": "date-time", "description": "When the score was achieved." }
+      },
+      "required": ["uid", "displayName", "score", "timestamp"]
+    },
+    "User": {
+      "title": "User Profile",
+      "description": "User profile information.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "displayName": { "type": "string" },
+        "photoURL": { "type": "string" },
+        "highScore": { "type": "integer" },
+        "gems": { "type": "integer" },
+        "coins": { "type": "integer" }
+      },
+      "required": ["uid", "displayName"]
+    }
+  },
+  "firestore": {
+    "leaderboard/{entryId}": {
+      "schema": "LeaderboardEntry",
+      "description": "Global leaderboard entries."
+    },
+    "users/{userId}": {
+      "schema": "User",
+      "description": "User profile data."
+    }
+  }
+}

@@ -1,0 +1,108 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: leaderboard
+    // Document ID: auto-generated or uid
+    // Fields:
+    //   - uid: string (required) - The user's unique ID
+    //   - displayName: string (required) - The user's display name
+    //   - score: number (required) - The high score achieved
+    //   - timestamp: timestamp (required) - When the score was achieved
+    //
+    // Collection: users
+    // Document ID: userId (uid)
+    // Fields:
+    //   - uid: string (required)
+    //   - displayName: string (required)
+    //   - photoURL: string (optional)
+    //   - highScore: number (optional)
+    //   - gems: number (optional)
+    //   - coins: number (optional)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && 
+        (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin' || 
+         (request.auth.token.email == "antoniomalhe@gmail.com" && request.auth.token.email_verified == true));
+    }
+
+    function hasOnlyAllowedFields(data, allowedFields) {
+      return data.keys().hasOnly(allowedFields);
+    }
+
+    function isValidLeaderboardEntry(data) {
+      return hasOnlyAllowedFields(data, ['uid', 'displayName', 'score', 'timestamp']) &&
+             data.keys().hasAll(['uid', 'displayName', 'score', 'timestamp']) &&
+             data.uid is string && data.uid == request.auth.uid &&
+             data.displayName is string && data.displayName.size() > 0 && data.displayName.size() < 50 &&
+             data.score is number && data.score >= 0 && data.score < 1000000 &&
+             data.timestamp == request.time;
+    }
+
+    function isValidScoreUpdate(newData, oldData) {
+      // Anti-cheat:
+      // 1. New score must be higher
+      return newData.score > oldData.score;
+    }
+
+    function isValidUser(data) {
+      let allowedFields = ['uid', 'displayName', 'photoURL', 'highScore', 'gems', 'coins', 'playerColor', 'unlockedColors'];
+      return hasOnlyAllowedFields(data, allowedFields) &&
+             data.keys().hasAll(['uid', 'displayName']) &&
+             data.uid is string && data.uid == request.auth.uid &&
+             data.displayName is string && data.displayName.size() > 0 && data.displayName.size() < 50 &&
+             (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() < 500)) &&
+             (!('highScore' in data) || (data.highScore is number && data.highScore >= 0)) &&
+             (!('gems' in data) || data.gems is number) &&
+             (!('coins' in data) || data.coins is number) &&
+             (!('playerColor' in data) || (data.playerColor is string && data.playerColor.size() < 20)) &&
+             (!('unlockedColors' in data) || (data.unlockedColors is list && data.unlockedColors.size() < 50));
+    }
+
+    // ===============================================================
+    // Rules
+    // ===============================================================
+
+    match /leaderboard/{entryId} {
+      allow read: if true;
+      
+      allow create: if isAuthenticated() && 
+                      isValidLeaderboardEntry(request.resource.data);
+      
+      allow update: if isAuthenticated() && 
+                      isOwner(resource.data.uid) && 
+                      isValidLeaderboardEntry(request.resource.data) &&
+                      isValidScoreUpdate(request.resource.data, resource.data);
+      
+      allow delete: if isAdmin();
+    }
+
+    match /users/{userId} {
+      // Public profiles can be read if needed, but let's keep it private for now unless owner
+      allow read: if isOwner(userId) || isAdmin();
+      
+      // Users can manage their own profile
+      allow create: if isOwner(userId) && isValidUser(request.resource.data);
+      allow update: if isOwner(userId) && isValidUser(request.resource.data);
+      
+      // Only admin can delete
+      allow delete: if isAdmin();
+    }
+  }
+}
