@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from 'next';
 import './globals.css'; // Global styles
+import { Analytics } from "@vercel/analytics/next"
 
 export const metadata: Metadata = {
   title: 'Skyward Bouncer',
@@ -20,7 +21,7 @@ export const viewport: Viewport = {
   userScalable: false,
 };
 
-export default function RootLayout({children}: {children: React.ReactNode}) {
+export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en">
       <head>
