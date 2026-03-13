@@ -99,13 +99,13 @@ const playSound = (type: 'jump' | 'powerup' | 'break' | 'gameover' | 'coin' | 'e
 // --- Game Constants ---
 const CANVAS_WIDTH = 500;
 const CANVAS_HEIGHT = 750;
-const GRAVITY = 0.32;
-const JUMP_FORCE = -10.0;
-const SPRING_FORCE = -16.5;
-const JETPACK_SPEED = -12.5;
-const PLAYER_ACCEL = 1.4;
+const GRAVITY = 0.30;
+const JUMP_FORCE = -10.5;
+const SPRING_FORCE = -17.5;
+const JETPACK_SPEED = -13.0;
+const PLAYER_ACCEL = 1.45;
 const PLAYER_FRICTION = 0.82;
-const MAX_SPEED = 8.5;
+const MAX_SPEED = 9.0;
 const PLATFORM_WIDTH = 60;
 const PLATFORM_HEIGHT = 15;
 const PLAYER_SIZE = 30;
@@ -156,6 +156,7 @@ interface Particle {
   maxLife: number;
   color: string;
   size: number;
+  isWind?: boolean;
 }
 
 interface Player {
@@ -202,6 +203,9 @@ export default function Game() {
   const [highScore, setHighScore] = useState(0);
   const [coins, setCoins] = useState(0);
   const [gems, setGems] = useState(0);
+  const [jumpCombo, setJumpCombo] = useState(0);
+  const lastSaveTimeRef = useRef(0);
+  const comboRef = useRef(0);
   const [level, setLevel] = useState(1);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [playerColor, setPlayerColor] = useState('#FF9800');
@@ -269,6 +273,7 @@ export default function Game() {
           const localHighScore = parseInt(localStorage.getItem('skyward_high_score') || '0', 10);
           const newHighScore = Math.max(data.highScore, localHighScore);
           setHighScore(newHighScore);
+          highScoreRef.current = newHighScore;
           localStorage.setItem('skyward_high_score', newHighScore.toString());
         }
         
@@ -305,6 +310,7 @@ export default function Game() {
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (u) => {
       setUser(u);
+      userRef.current = u;
       setIsAuthLoading(false);
       if (u) {
         // Sync user data if needed
@@ -348,7 +354,11 @@ export default function Game() {
     const savedInventory = localStorage.getItem('skyward_inventory');
 
     requestAnimationFrame(() => {
-      if (savedHighScore) setHighScore(parseInt(savedHighScore, 10));
+      if (savedHighScore) {
+        const hs = parseInt(savedHighScore, 10);
+        setHighScore(hs);
+        highScoreRef.current = hs;
+      }
       if (savedCoins) setCoins(parseInt(savedCoins, 10));
       if (savedGems) setGems(parseInt(savedGems, 10));
       if (savedColor) setPlayerColor(savedColor);
@@ -381,8 +391,13 @@ export default function Game() {
   const particlesRef = useRef<Particle[]>([]);
   const cameraYRef = useRef(0);
   const scoreRef = useRef(0);
+  const levelRef = useRef(1);
+  const highScoreRef = useRef(0);
+  const userRef = useRef<FirebaseUser | null>(null);
   const lastPlatformYRef = useRef(CANVAS_HEIGHT);
   const platformIdCounter = useRef(0);
+  const lastPlatformIdRef = useRef<number | null>(null);
+  const consecutiveRiskyRef = useRef(0);
   const animationFrameId = useRef<number>(0);
   const screenShakeRef = useRef({ timer: 0, intensity: 0 });
   const windForceRef = useRef(0);
@@ -419,6 +434,7 @@ export default function Game() {
     };
     cameraYRef.current = 0;
     scoreRef.current = 0;
+    levelRef.current = 1;
     setScore(0);
     setLevel(1);
     lastPlatformYRef.current = CANVAS_HEIGHT;
@@ -427,6 +443,8 @@ export default function Game() {
     enemiesRef.current = [];
     particlesRef.current = [];
     platformIdCounter.current = 0;
+    lastPlatformIdRef.current = null;
+    consecutiveRiskyRef.current = 0;
     screenShakeRef.current = { timer: 0, intensity: 0 };
     windForceRef.current = 0;
 
@@ -450,82 +468,130 @@ export default function Game() {
     setGameState('PLAYING');
   };
 
-  const generatePlatform = (y: number, customWidth?: number, customType?: typeof PLATFORM_TYPES[number], customX?: number): typeof PLATFORM_TYPES[number] => {
+  const generatePlatform = (y: number, customWidth?: number, customType?: typeof PLATFORM_TYPES[number], customX?: number, forceSpawn: boolean = false): Platform | null => {
     const currentScore = scoreRef.current;
     let type: typeof PLATFORM_TYPES[number] = customType || 'STATIC';
     let vx = 0;
 
     if (!customType) {
-      // Level progression logic (0-1000m, 1000-2500m, etc)
       const rand = Math.random();
-      if (currentScore > 8000) {
+      
+      const riskyLimit = currentScore > 8000 ? 1 : 2;
+      const forceSolid = consecutiveRiskyRef.current >= riskyLimit;
+
+      if (forceSolid) {
+        type = Math.random() < 0.2 ? 'BOUNCY' : 'STATIC';
+        consecutiveRiskyRef.current = 0;
+      } else if (currentScore > 8000) {
+        // High Score Balance: Reduce FAKE rate and prioritize STATIC/BOUNCY
         if (rand < 0.20) type = 'MOVING';
-        else if (rand < 0.40) type = 'CRUMBLING';
-        else if (rand < 0.60) type = 'FAKE';
-        else if (rand < 0.75) type = 'FRAGILE';
-        else if (rand < 0.85) type = 'BOUNCY';
+        else if (rand < 0.35) type = 'CRUMBLING';
+        else if (rand < 0.45) type = 'FAKE'; // Reduced to 10%
+        else if (rand < 0.55) type = 'FRAGILE';
+        else if (rand < 0.75) type = 'BOUNCY';
+        else type = 'STATIC'; // Increased base safety
       } else if (currentScore > 5000) {
-        if (rand < 0.15) type = 'MOVING';
-        else if (rand < 0.30) type = 'CRUMBLING';
-        else if (rand < 0.40) type = 'FAKE';
-        else if (rand < 0.50) type = 'FRAGILE';
-        else if (rand < 0.65) type = 'BOUNCY';
+        if (rand < 0.20) type = 'MOVING';
+        else if (rand < 0.35) type = 'CRUMBLING';
+        else if (rand < 0.45) type = 'FAKE';
+        else if (rand < 0.55) type = 'FRAGILE';
+        else if (rand < 0.70) type = 'BOUNCY';
       } else if (currentScore > 2500) {
         if (rand < 0.15) type = 'MOVING';
         else if (rand < 0.25) type = 'CRUMBLING';
-        else if (rand < 0.30) type = 'FAKE';
-        else if (rand < 0.35) type = 'FRAGILE';
-        else if (rand < 0.45) type = 'BOUNCY';
+        else if (rand < 0.35) type = 'BOUNCY';
       } else if (currentScore > 1000) {
         if (rand < 0.10) type = 'MOVING';
-        else if (rand < 0.15) type = 'CRUMBLING';
         else if (rand < 0.20) type = 'BOUNCY';
+      }
+
+      // Track risky platforms
+      if (type === 'FAKE' || type === 'FRAGILE' || type === 'CRUMBLING') {
+        consecutiveRiskyRef.current++;
       } else {
-        if (rand < 0.05) type = 'MOVING';
+        consecutiveRiskyRef.current = 0;
       }
     }
 
     if (type === 'MOVING') {
-      vx = (Math.random() * 2 + 1) * (Math.random() > 0.5 ? 1 : -1);
-      if (currentScore > 2500) vx *= 1.5;
-      if (currentScore > 8000) vx *= 1.5;
+      vx = (Math.random() * 2 + 1.5) * (Math.random() > 0.5 ? 1 : -1);
+      if (currentScore > 2500) vx *= 1.2;
     }
 
-    // Dynamic width
-    const pWidth = customWidth || (PLATFORM_WIDTH + (Math.random() * 40 - 20));
+    // Organic Width Scaling: Platforms get narrower as the score increases
+    const minWidth = 65;
+    const maxWidth = PLATFORM_WIDTH;
+    const scoreFactor = Math.min(currentScore / 15000, 1);
+    const targetWidth = maxWidth - (scoreFactor * (maxWidth - minWidth));
     
-    // Attempt to find a non-overlapping X position
+    const pWidth = customWidth || (targetWidth + (Math.random() * 20 - 10));
     let x = customX !== undefined ? customX : Math.random() * (CANVAS_WIDTH - pWidth);
     
-    // Anti-collision check: try up to 10 times to find a clear spot if not a custom fixed position
-    if (customX === undefined) {
-      for (let attempt = 0; attempt < 10; attempt++) {
-        const hasOverlap = platformsRef.current.some(p => {
-          // Check for vertical proximity (within 35 pixels)
-          const verticalOverlap = Math.abs(p.y - y) < 35;
-          if (!verticalOverlap) return false;
-          
-          // Check for horizontal overlap with extra clearance (20px)
-          const margin = 20;
-          const horizontalOverlap = (x < p.x + p.width + margin) && (x + pWidth + margin > p.x);
-          
-          // Special case: if either platform is MOVING, they shouldn't share a lane
-          if (type === 'MOVING' || p.type === 'MOVING') {
-            return verticalOverlap; // If vertical overlap, we reject it to avoid lane sharing
-          }
-          
-          return horizontalOverlap;
-        });
+    // UNIVERSAL COLLISION CHECK (Enforced for all generations)
+    let finalX = x;
+    let finalY = y;
+    let success = false;
+
+    // We allow a small "nudge" even for customX to prevent overlapping
+    const maxNudge = customX !== undefined ? 30 : 200; 
+    
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const currentX = customX !== undefined ? 
+        (customX + (attempt === 0 ? 0 : (attempt % 2 === 0 ? attempt * 2 : -attempt * 2))) : 
+        Math.random() * (CANVAS_WIDTH - pWidth);
+      
+      // Keep within bounds
+      const boundedX = Math.max(0, Math.min(CANVAS_WIDTH - pWidth, currentX));
+
+      const hasOverlap = platformsRef.current.some(p => {
+        const verticalDist = Math.abs(p.y - y);
         
-        if (!hasOverlap) break;
-        x = Math.random() * (CANVAS_WIDTH - pWidth);
+        // [ANTI-CLUSTERING] Hard vertical exclusion: No two platforms within 45px vertically, regardless of X.
+        if (verticalDist < 45) return true;
+
+        // Vertical buffer: 60px standard, 120px above BOUNCY (with horizontal check)
+        const verticalOverlap = verticalDist < (p.type === 'BOUNCY' && p.y > y ? 120 : 60);
+        
+        // Horizontal buffer: 25px
+        const margin = 25;
+        const horizontalOverlap = (boundedX < p.x + p.width + margin) && (boundedX + pWidth + margin > p.x);
+
+        // Lane Clearance: MOVING platforms reserve their entire horizontal lane travel path
+        if (type === 'MOVING' || p.type === 'MOVING') {
+          return verticalDist < 50; 
+        }
+        
+        return verticalOverlap && horizontalOverlap;
+      });
+      
+      if (!hasOverlap) {
+        finalX = boundedX;
+        success = true;
+        break;
       }
+      
+      // Attempt 15-20: Try shifting target Y slightly if stuck (Emergency Search)
+      if (attempt >= 15 && forceSpawn) {
+        y += (attempt % 2 === 0 ? 5 : -5);
+      }
+
+      if (customX !== undefined && attempt > 10) break; // Don't nudge too far from intended pattern spot
+    }
+
+    if (!success && customX === undefined && !forceSpawn) {
+      // If we can't find a spot, just don't spawn (prevents clustering)
+      return null; 
+    }
+
+    // Force spawn if necessary (for emergency save points)
+    if (!success && forceSpawn) {
+      finalX = customX !== undefined ? Math.max(0, Math.min(CANVAS_WIDTH - pWidth, customX)) : (CANVAS_WIDTH - pWidth) / 2;
     }
 
     const platform: Platform = {
       id: platformIdCounter.current++,
-      x,
-      y,
+      x: finalX,
+      y: finalY,
       width: pWidth,
       height: PLATFORM_HEIGHT,
       type,
@@ -538,90 +604,227 @@ export default function Game() {
     platformsRef.current.push(platform);
     lastPlatformYRef.current = Math.min(lastPlatformYRef.current, y);
 
-    // Generate Power-ups or Enemies
-    if (Math.random() < 0.12 && type === 'STATIC') {
+    // Power-up generation logic
+    const powerChance = type === 'STATIC' ? 0.15 : (type === 'BOUNCY' ? 0.05 : 0);
+    if (Math.random() < powerChance) {
       const pTypeRand = Math.random();
       let pType: PowerUp['type'] = 'COIN';
-      if (pTypeRand < 0.05) pType = 'GEM';
-      else if (pTypeRand < 0.15) pType = 'JETPACK';
-      else if (pTypeRand < 0.35) pType = 'SHIELD';
-      else if (pTypeRand < 0.55) pType = 'MAGNET';
-      else if (pTypeRand < 0.75) pType = 'SPRING';
+      if (pTypeRand < 0.08) pType = 'GEM';
+      else if (pTypeRand < 0.18) pType = 'JETPACK';
+      else if (pTypeRand < 0.38) pType = 'SHIELD';
+      else if (pTypeRand < 0.58) pType = 'MAGNET';
+      else if (pTypeRand < 0.78) pType = 'SPRING';
 
       powerUpsRef.current.push({
         id: platformIdCounter.current++,
         x: platform.x + platform.width / 2 - 10,
-        y: platform.y - 20,
+        y: platform.y - 25,
         type: pType,
         collected: false,
       });
-    } else if (Math.random() < 0.05 && type === 'STATIC' && currentScore > 500) {
-      let eType: 'STATIC' | 'MOVING' | 'CHASING' = 'STATIC';
-      let eVx = 0;
-      if (currentScore > 8000 && Math.random() < 0.4) {
-        eType = 'CHASING';
-      } else if (currentScore > 2500 && Math.random() < 0.5) {
-        eType = 'MOVING';
-        eVx = (Math.random() * 2 + 1) * (Math.random() > 0.5 ? 1 : -1);
-      }
-
-      enemiesRef.current.push({
-        id: platformIdCounter.current++,
-        x: platform.x + platform.width / 2 - 15,
-        y: platform.y - 30,
-        width: 30,
-        height: 30,
-        dead: false,
-        type: eType,
-        vx: eVx,
-      });
     }
 
-    return type;
+    return platform;
   };
 
   const lastSpawnedTypeRef = useRef<typeof PLATFORM_TYPES[number]>('STATIC');
 
   const spawnPattern = (baseY: number) => {
+    const currentScore = scoreRef.current;
     const rand = Math.random();
-    const isLastRisky = lastSpawnedTypeRef.current === 'FRAGILE' || lastSpawnedTypeRef.current === 'CRUMBLING';
+    const intensity = Math.min(currentScore / 12000, 1);
     
-    // If the last platform was risky, we enforce a safety gap and a STATIC type next
-    if (isLastRisky) {
-      const gap = 55 + Math.random() * 15; // Small safe gap
-      lastSpawnedTypeRef.current = generatePlatform(baseY - gap, PLATFORM_WIDTH, 'STATIC');
-      return gap;
+    const getSafeGap = (min: number, max: number) => {
+      const cap = 142;
+      return min + (Math.random() * (Math.min(max, cap) - min));
+    };
+
+    const spawnedInPattern: number[] = [];
+    const spawnAndTrack = (y: number, w: number, t: typeof PLATFORM_TYPES[number], x?: number) => {
+      const p = generatePlatform(y, w, t, x);
+      if (p) spawnedInPattern.push(p.id);
+      return p;
+    };
+
+    const spawnItemAt = (x: number, y: number, type: PowerUp['type']) => {
+      powerUpsRef.current.push({
+        id: platformIdCounter.current++,
+        x,
+        y,
+        type,
+        collected: false,
+      });
+    };
+
+    const rollbackPattern = () => {
+      platformsRef.current = platformsRef.current.filter(p => !spawnedInPattern.includes(p.id));
+    };
+
+    // GAUNTLET ARCHETYPES
+    if (rand < 0.12 * intensity && currentScore > 2000) {
+      // THE WINDMILL
+      const midY = baseY - 110;
+      const p1 = spawnAndTrack(midY, 45, 'STATIC', CANVAS_WIDTH/2 - 22.5);
+      const p2 = spawnAndTrack(midY - 50, 65, 'MOVING', 30);
+      const p3 = spawnAndTrack(midY - 130, 65, 'MOVING', CANVAS_WIDTH - 95);
+      
+      if (!p1 || !p2 || !p3) {
+        rollbackPattern();
+      } else {
+        lastSpawnedTypeRef.current = 'MOVING';
+        return 180;
+      }
+    } 
+    
+    if (rand < 0.20 * intensity && currentScore > 4000) {
+      // GEM ISLAND
+      const xStart = 50 + Math.random() * (CANVAS_WIDTH - 200);
+      const p1 = spawnAndTrack(baseY, 40, 'STATIC', xStart);
+      const p2 = spawnAndTrack(baseY - 75, 40, 'BOUNCY', xStart + 60);
+      const p3 = spawnAndTrack(baseY - 145, 40, 'STATIC', xStart + 120);
+      
+      if (!p1 || !p2 || !p3) {
+        rollbackPattern();
+      } else {
+        powerUpsRef.current.push({
+          id: platformIdCounter.current++,
+          x: xStart + 60 + 10,
+          y: baseY - 75 - 30,
+          type: 'GEM',
+          collected: false,
+        });
+        lastSpawnedTypeRef.current = 'STATIC';
+        return 190;
+      }
     }
 
-    if (rand < 0.2 && scoreRef.current > 500) {
-      // STAIRS pattern
+    if (rand < 0.18 && currentScore > 600) {
+      // STAIRS
       const steps = 3 + Math.floor(Math.random() * 2);
       const dir = Math.random() > 0.5 ? 1 : -1;
-      const xStart = dir === 1 ? 50 : CANVAS_WIDTH - 110;
+      const xStart = dir === 1 ? 40 : CANVAS_WIDTH - 100;
+      let allSpawned = true;
       for (let i = 0; i < steps; i++) {
-        generatePlatform(baseY - i * 85, 50, 'STATIC', xStart + i * 60 * dir);
+        const type = (i === steps - 1) ? 'STATIC' : (Math.random() < 0.25 ? 'FRAGILE' : 'STATIC');
+        if (!spawnAndTrack(baseY - i * 85, 45, type, xStart + i * 50 * dir)) {
+          allSpawned = false;
+          break;
+        }
       }
-      lastSpawnedTypeRef.current = 'STATIC';
-      return steps * 85;
-    } else if (rand < 0.35 && scoreRef.current > 1500) {
-      // CLUSTER pattern
-      const spacing = 140 + Math.random() * 60;
-      const xStart = Math.random() * (CANVAS_WIDTH - spacing - 60);
-      generatePlatform(baseY, 50, 'STATIC', xStart);
-      lastSpawnedTypeRef.current = generatePlatform(baseY - 25, 50, 'STATIC', xStart + spacing);
-      return 100;
-    } else if (rand < 0.45 && scoreRef.current > 3000) {
-      // DOUBLE TROUBLE
-      generatePlatform(baseY, 60, 'MOVING', 50);
-      lastSpawnedTypeRef.current = generatePlatform(baseY - 140, 60, 'MOVING', CANVAS_WIDTH - 110);
-      return 160;
-    } else {
-      // Default single platform
-      const baseGap = 60 + Math.min(scoreRef.current / 120, 65);
-      const gap = baseGap + Math.random() * 40 - 10;
-      lastSpawnedTypeRef.current = generatePlatform(baseY - gap);
-      return gap;
+      if (!allSpawned) {
+        rollbackPattern();
+      } else {
+        lastSpawnedTypeRef.current = 'STATIC';
+        return steps * 85;
+      }
+    } 
+
+    if (rand < 0.3 && currentScore > 1200) {
+      // DUAL CLUSTER (Refactored for vertical separation)
+      const gapY = getSafeGap(110, 140);
+      const xOffset = 180 + Math.random() * 50;
+      const xStart = Math.random() * (CANVAS_WIDTH - xOffset - 50);
+      const p1 = spawnAndTrack(baseY, 50, 'STATIC', xStart);
+      const p2 = spawnAndTrack(baseY - 60, 50, 'STATIC', xStart + xOffset); // 60px vertical gap
+      if (!p1 || !p2) {
+        rollbackPattern();
+      } else {
+        lastSpawnedTypeRef.current = 'STATIC';
+        return gapY;
+      }
     }
+
+    // NEW MASTERCLASS ARCHETYPES
+    if (rand < 0.15 * intensity && currentScore > 6000) {
+      // THE VORTEX: Circular formation
+      const centerX = CANVAS_WIDTH / 2;
+      const centerY = baseY - 120;
+      const radius = 80;
+      let allOk = true;
+      for (let i = 0; i < 5; i++) {
+        const angle = (i / 5) * Math.PI * 2;
+        const px = centerX + Math.cos(angle) * radius - 20;
+        const py = centerY + Math.sin(angle) * radius;
+        if (!spawnAndTrack(py, 40, 'STATIC', px)) {
+          allOk = false;
+          break;
+        }
+      }
+      if (!allOk) {
+        rollbackPattern();
+      } else {
+        spawnItemAt(centerX - 10, centerY - 10, 'GEM');
+        lastSpawnedTypeRef.current = 'STATIC';
+        return 240;
+      }
+    }
+
+    if (rand < 0.12 * intensity && currentScore > 3000) {
+      // THE SNAKE: Winding horizontal chain
+      const steps = 6;
+      let curX = 50 + Math.random() * (CANVAS_WIDTH - 150);
+      let allOk = true;
+      for (let i = 0; i < steps; i++) {
+        const type = i % 2 === 0 ? 'FRAGILE' : 'CRUMBLING';
+        if (!spawnAndTrack(baseY - i * 70, 45, type, curX)) {
+          allOk = false;
+          break;
+        }
+        curX += (Math.random() > 0.5 ? 60 : -60);
+        curX = Math.max(20, Math.min(CANVAS_WIDTH - 70, curX));
+      }
+      if (!allOk) {
+        rollbackPattern();
+      } else {
+        lastSpawnedTypeRef.current = 'CRUMBLING';
+        return steps * 70;
+      }
+    }
+
+    if (rand < 0.10 * intensity && currentScore > 5000) {
+      // THE GAUNTLET: Sequential narrow movers
+      const count = 3;
+      let allOk = true;
+      for (let i = 0; i < count; i++) {
+        if (!spawnAndTrack(baseY - i * 110, 50, 'MOVING', i % 2 === 0 ? 20 : CANVAS_WIDTH - 70)) {
+          allOk = false;
+          break;
+        }
+      }
+      if (!allOk) {
+        rollbackPattern();
+      } else {
+        lastSpawnedTypeRef.current = 'MOVING';
+        return count * 110;
+      }
+    }
+
+    if (rand < 0.08 * intensity && currentScore > 7000) {
+      // THE SKY BRIDGE: Dense horizontal rewards
+      const xStart = 40;
+      const count = 4;
+      let allOk = true;
+      for (let i = 0; i < count; i++) {
+        const p = spawnAndTrack(baseY, 45, 'STATIC', xStart + i * 100);
+        if (!p) {
+          allOk = false;
+          break;
+        }
+        if (Math.random() < 0.7) spawnItemAt(p.x + 15, p.y - 25, 'COIN');
+      }
+      if (!allOk) {
+        rollbackPattern();
+      } else {
+        lastSpawnedTypeRef.current = 'STATIC';
+        return 160;
+      }
+    }
+
+    // EMERGENCY FALLBACK / DEFAULT
+    const gap = getSafeGap(75 + (intensity * 40), 100 + (intensity * 60));
+    const finalP = generatePlatform(baseY - gap, undefined, undefined, undefined, true); // Force spawn fallback
+    lastSpawnedTypeRef.current = finalP?.type || 'STATIC';
+    return gap;
   };
 
   const PLATFORM_TYPES = ['STATIC', 'MOVING', 'FRAGILE', 'FAKE', 'CRUMBLING', 'BOUNCY'] as const;
@@ -699,21 +902,25 @@ export default function Game() {
       if (Math.abs(player.vx) < 0.1) player.vx = 0;
 
       // Update wind force (active from level 3, 2500+ points)
-      if (level >= 3) {
-        windForceRef.current = Math.sin(performance.now() / 2000) * 0.5;
+      if (levelRef.current >= 3) {
+        // Softened wind force (up to 0.8 at high scores)
+        const windIntensity = 0.3 + (Math.min(scoreRef.current / 20000, 0.5));
+        windForceRef.current = Math.sin(performance.now() / 3000) * windIntensity;
         player.vx += windForceRef.current;
         
-        // Spawn wind particles if wind is strong
-        if (Math.abs(windForceRef.current) > 0.1 && Math.random() < 0.1) {
+        // Spawn wind particles more sparsely
+        if (Math.abs(windForceRef.current) > 0.15 && Math.random() < 0.15) {
+          const isLeftToRight = windForceRef.current > 0;
           particlesRef.current.push({
-            x: windForceRef.current > 0 ? 0 : CANVAS_WIDTH,
+            x: isLeftToRight ? -20 : CANVAS_WIDTH + 20,
             y: cameraYRef.current + Math.random() * CANVAS_HEIGHT,
-            vx: windForceRef.current * 10 + (Math.random() * 2 - 1),
-            vy: 0,
-            life: 1,
-            maxLife: 1,
-            color: 'rgba(255,255,255,0.3)',
-            size: Math.random() * 2 + 1,
+            vx: windForceRef.current * 8 + (Math.random() * 2 - 1),
+            vy: (Math.random() - 0.5) * 1,
+            life: 2.5, // Long life to cross screen
+            maxLife: 2.5,
+            color: 'rgba(255, 255, 255, 0.4)',
+            size: Math.random() * 3 + 2,
+            isWind: true,
           });
         }
       } else {
@@ -807,10 +1014,10 @@ export default function Game() {
         setScore(scoreRef.current);
 
         // Update level
-        if (scoreRef.current > 8000 && level !== 5) setLevel(5);
-        else if (scoreRef.current > 5000 && scoreRef.current <= 8000 && level !== 4) setLevel(4);
-        else if (scoreRef.current > 2500 && scoreRef.current <= 5000 && level !== 3) setLevel(3);
-        else if (scoreRef.current > 1000 && scoreRef.current <= 2500 && level !== 2) setLevel(2);
+        if (scoreRef.current > 8000 && levelRef.current !== 5) { levelRef.current = 5; setLevel(5); }
+        else if (scoreRef.current > 5000 && scoreRef.current <= 8000 && levelRef.current !== 4) { levelRef.current = 4; setLevel(4); }
+        else if (scoreRef.current > 2500 && scoreRef.current <= 5000 && levelRef.current !== 3) { levelRef.current = 3; setLevel(3); }
+        else if (scoreRef.current > 1000 && scoreRef.current <= 2500 && levelRef.current !== 2) { levelRef.current = 2; setLevel(2); }
       }
 
       // Generate new platforms
@@ -827,8 +1034,8 @@ export default function Game() {
       particlesRef.current.forEach(p => {
         p.x += p.vx;
         p.y += p.vy;
-        p.vy += GRAVITY * 0.5;
-        p.life -= dt * 2;
+        if (!p.isWind) p.vy += GRAVITY * 0.5;
+        p.life -= dt * (p.isWind ? 1 : 2);
       });
       particlesRef.current = particlesRef.current.filter(p => p.life > 0);
 
@@ -863,9 +1070,27 @@ export default function Game() {
             player.y + player.height >= p.y &&
             prevBottom <= p.y + 10 // Added tolerance
           ) {
+            // Same-platform check: reset combo if player lands on the same block they left
+            if (lastPlatformIdRef.current === p.id) {
+              comboRef.current = 0;
+            } else {
+              comboRef.current++;
+            }
+            
+            setJumpCombo(comboRef.current);
+            lastPlatformIdRef.current = p.id;
+
+            // Visual feedback for high combo
+            if (comboRef.current >= 5) {
+              spawnParticles(player.x + player.width/2, player.y + player.height, '#FFD700', 8, 4);
+              if (comboRef.current % 5 === 0) {
+                screenShakeRef.current = { timer: 0.2, intensity: 8 };
+              }
+            }
+
             if (p.type === 'FRAGILE') {
               p.broken = true;
-              player.vy = JUMP_FORCE * 0.65; // Improved from 0.5
+              player.vy = JUMP_FORCE * 0.85; // Increased from 0.65
               player.stretch = 1.3;
               player.squash = 0.8;
               playSound('break', soundEnabledRef.current);
@@ -876,7 +1101,7 @@ export default function Game() {
                 p.hitsLeft -= 1;
                 if (p.hitsLeft <= 0) {
                   p.broken = true;
-                  player.vy = JUMP_FORCE * 0.8; // Slightly weaker jump
+                  player.vy = JUMP_FORCE * 0.95; // Increased from 0.8
                   player.stretch = 1.4;
                   player.squash = 0.7;
                   playSound('break', soundEnabledRef.current);
@@ -964,7 +1189,9 @@ export default function Game() {
             playSound('coin', soundEnabledRef.current);
             pColor = '#FFD700';
             setCoins(c => {
-              const newCoins = c + 1;
+              // Bonus based on combo
+              const bonus = Math.floor(comboRef.current / 10);
+              const newCoins = c + 1 + bonus;
               localStorage.setItem('skyward_coins', newCoins.toString());
               return newCoins;
             });
@@ -1024,9 +1251,20 @@ export default function Game() {
         }
       });
 
-      // Game Over condition
+      // Game Over condition with Savior Mechanic
       if (player.y > cameraYRef.current + CANVAS_HEIGHT) {
-        handleGameOver();
+        // Savior Mechanic: If falling, spawn a bounce platform once per 45s
+        const canSave = (performance.now() - lastSaveTimeRef.current) > 45000;
+        if (canSave && player.vy > 0 && gameState === 'PLAYING') {
+          lastSaveTimeRef.current = performance.now();
+          const saviorX = Math.max(0, Math.min(CANVAS_WIDTH - 100, player.x - 30));
+          generatePlatform(cameraYRef.current + CANVAS_HEIGHT - 20, 100, 'BOUNCY', saviorX);
+          playSound('powerup', soundEnabledRef.current);
+          screenShakeRef.current = { timer: 0.3, intensity: 10 };
+          spawnParticles(player.x + player.width/2, cameraYRef.current + CANVAS_HEIGHT, '#00BCD4', 30, 8);
+        } else {
+          handleGameOver();
+        }
       }
 
       draw(ctx);
@@ -1036,21 +1274,25 @@ export default function Game() {
     function handleGameOver() {
       setGameState('GAME_OVER');
       playSound('gameover', soundEnabledRef.current);
+      comboRef.current = 0;
+      setJumpCombo(0);
+      lastPlatformIdRef.current = null;
       
       const currentScore = scoreRef.current;
       
-      if (currentScore > highScore) {
+      if (currentScore > highScoreRef.current) {
         setHighScore(currentScore);
+        highScoreRef.current = currentScore;
         localStorage.setItem('skyward_high_score', currentScore.toString());
         
         // Save to Firebase if logged in
-        if (user) {
-          saveHighScore(user, currentScore).catch(e => console.error("Score save error:", e));
+        if (userRef.current) {
+          saveHighScore(userRef.current, currentScore).catch(e => console.error("Score save error:", e));
         }
       }
 
       // Sync currency to Firebase
-      if (user) {
+      if (userRef.current) {
         const currentCoins = parseInt(localStorage.getItem('skyward_coins') || '0', 10);
         const currentGems = parseInt(localStorage.getItem('skyward_gems') || '0', 10);
         syncCoinsAndGemsToFirebase(currentCoins, currentGems);
@@ -1079,23 +1321,28 @@ export default function Game() {
     };
 
     function draw(ctx: CanvasRenderingContext2D) {
+      // RESET TRANSFORM AND CLEAR (Safety measure against scaling/smearing)
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+      
       // Background based on level and score
       const bgGradient = ctx.createLinearGradient(0, 0, 0, CANVAS_HEIGHT);
+      const currentLevel = levelRef.current;
       
       // Dynamic color shifting based on score within the level
       const scoreProgress = (scoreRef.current % 1000) / 1000; 
       
-      if (level === 1) {
+      if (currentLevel === 1) {
         bgGradient.addColorStop(0, '#4facfe');
         // Shift bottom color slightly based on score
         bgGradient.addColorStop(1, `rgba(0, ${242 - scoreProgress * 50}, 254, 1)`);
-      } else if (level === 2) {
+      } else if (currentLevel === 2) {
         bgGradient.addColorStop(0, '#fa709a');
         bgGradient.addColorStop(1, `rgba(254, ${225 - scoreProgress * 50}, 64, 1)`);
-      } else if (level === 3) {
+      } else if (currentLevel === 3) {
         bgGradient.addColorStop(0, '#0B0B2A');
         bgGradient.addColorStop(1, `rgba(26, 26, ${75 + scoreProgress * 30}, 1)`);
-      } else if (level === 4) {
+      } else if (currentLevel === 4) {
         bgGradient.addColorStop(0, '#4A148C');
         bgGradient.addColorStop(1, `rgba(136, 14, ${79 + scoreProgress * 40}, 1)`);
       } else {
@@ -1107,7 +1354,7 @@ export default function Game() {
 
       // Draw dynamic celestial body (Sun/Moon/Planet) that rises with score
       const celestialY = CANVAS_HEIGHT - (scoreProgress * CANVAS_HEIGHT * 1.5) + 100;
-      if (level === 1) {
+      if (currentLevel === 1) {
         // Sun
         ctx.fillStyle = 'rgba(255, 235, 59, 0.8)';
         ctx.beginPath();
@@ -1117,7 +1364,7 @@ export default function Game() {
         ctx.shadowColor = '#FFEB3B';
         ctx.fill();
         ctx.shadowBlur = 0;
-      } else if (level === 3) {
+      } else if (currentLevel === 3) {
         // Moon
         ctx.fillStyle = 'rgba(224, 224, 224, 0.9)';
         ctx.beginPath();
@@ -1130,7 +1377,7 @@ export default function Game() {
         ctx.arc(CANVAS_WIDTH * 0.2 + 15, celestialY + 5, 12, 0, Math.PI * 2);
         ctx.arc(CANVAS_WIDTH * 0.2 - 5, celestialY + 15, 6, 0, Math.PI * 2);
         ctx.fill();
-      } else if (level === 5) {
+      } else if (currentLevel === 5) {
         // Distant Planet
         ctx.fillStyle = 'rgba(0, 188, 212, 0.6)';
         ctx.beginPath();
@@ -1145,9 +1392,9 @@ export default function Game() {
       }
 
       // Draw parallax elements (Clouds/Mountains)
-      if (level <= 2) {
+      if (currentLevel <= 2) {
         // Draw distant mountains
-        ctx.fillStyle = level === 1 ? 'rgba(255, 255, 255, 0.15)' : 'rgba(255, 150, 150, 0.1)';
+        ctx.fillStyle = currentLevel === 1 ? 'rgba(255, 255, 255, 0.15)' : 'rgba(255, 150, 150, 0.1)';
         const mountainSpeed = 0.05 + (scoreProgress * 0.02); // Slightly faster as score increases
         for (let i = 0; i < 3; i++) {
           const sy = (cameraYRef.current * mountainSpeed + i * (CANVAS_HEIGHT / 3)) % CANVAS_HEIGHT;
@@ -1162,7 +1409,7 @@ export default function Game() {
 
         // Draw 3 layers of clouds for deep parallax
         for (let layer = 0; layer < 3; layer++) {
-          ctx.fillStyle = level === 1 
+          ctx.fillStyle = currentLevel === 1 
             ? `rgba(255, 255, 255, ${0.3 + layer * 0.25})` 
             : `rgba(255, 200, 200, ${0.2 + layer * 0.2})`;
           
@@ -1189,34 +1436,36 @@ export default function Game() {
       }
 
       // Draw Wind Effect Overlay (Level 3+)
-      if (level >= 3) {
+      if (currentLevel >= 3) {
         const windForce = windForceRef.current;
         const absWind = Math.abs(windForce);
         if (absWind > 0.05) {
           ctx.save();
-          ctx.strokeStyle = `rgba(255, 255, 255, ${absWind * 0.4})`;
-          ctx.lineWidth = 1;
-          const time = performance.now() * 0.002;
           const direction = Math.sign(windForce);
+          ctx.strokeStyle = `rgba(255, 255, 255, ${absWind * 0.4})`;
+          ctx.lineWidth = 1.2;
+          const time = performance.now() * 0.0012; // Slower animation
           
-          for (let i = 0; i < 15; i++) {
-            const y = (i * 40 + time * 10) % CANVAS_HEIGHT;
-            const xOffset = (time * 500 * direction + i * 100) % CANVAS_WIDTH;
-            const x = xOffset < 0 ? xOffset + CANVAS_WIDTH : xOffset;
+          for (let i = 0; i < 18; i++) {
+            const windY = (i * 42 + time * 8) % CANVAS_HEIGHT;
+            const xOffset = (time * CANVAS_WIDTH * direction * 0.8 + i * 120) % (CANVAS_WIDTH + 200);
+            const windX = (xOffset < 0 ? xOffset + CANVAS_WIDTH + 200 : xOffset) - 100;
             
             ctx.beginPath();
-            ctx.moveTo(x, y);
-            ctx.lineTo(x + 40 * direction, y);
+            ctx.setLineDash([20, 40]);
+            ctx.moveTo(windX, windY);
+            ctx.lineTo(windX + 60 * direction, windY);
             ctx.stroke();
           }
+          ctx.setLineDash([]);
           ctx.restore();
         }
       }
 
       // Draw stars for night and space
-      if (level >= 3) {
+      if (currentLevel >= 3) {
         // Draw deep space nebula effect for level 5
-        if (level === 5) {
+        if (currentLevel === 5) {
           const nebulaSpeed = 0.02 + (scoreProgress * 0.01);
           const sy = (cameraYRef.current * nebulaSpeed) % CANVAS_HEIGHT;
           const actualSy = sy < 0 ? sy + CANVAS_HEIGHT : sy;
@@ -1239,7 +1488,7 @@ export default function Game() {
           ctx.fillStyle = `rgba(255, 255, 255, ${0.3 + layer * 0.3})`;
           const numStars = layer === 0 ? 50 : layer === 1 ? 25 : 12;
           // Star speed increases with score
-          const speed = (layer === 0 ? 0.05 : layer === 1 ? 0.2 : 0.45) * (level === 5 ? 1.5 : 1) + (scoreProgress * 0.1);
+          const speed = (layer === 0 ? 0.05 : layer === 1 ? 0.2 : 0.45) * (currentLevel === 5 ? 1.5 : 1) + (scoreProgress * 0.1);
           
           for(let i=0; i<numStars; i++) {
             const sy = (cameraYRef.current * speed + i * (CANVAS_HEIGHT / numStars)) % CANVAS_HEIGHT;
@@ -1258,7 +1507,7 @@ export default function Game() {
         }
         
         // Occasional shooting star in level 4 and 5
-        if (level >= 4 && Math.sin(performance.now() * 0.001) > 0.95) {
+        if (currentLevel >= 4 && Math.sin(performance.now() * 0.001) > 0.95) {
           const sx = (performance.now() * 0.5) % (CANVAS_WIDTH * 2) - CANVAS_WIDTH;
           const sy = (performance.now() * 0.5) % CANVAS_HEIGHT;
           ctx.strokeStyle = 'rgba(255, 255, 255, 0.8)';
@@ -1612,10 +1861,11 @@ export default function Game() {
       ctx.restore();
     }
 
+    draw(ctx);
     animationFrameId.current = requestAnimationFrame(update);
 
     return () => cancelAnimationFrame(animationFrameId.current);
-  }, [gameState, level, highScore, playerColor, user, syncCoinsAndGemsToFirebase]);
+  }, [gameState, playerColor, syncCoinsAndGemsToFirebase]);
 
   // --- Touch Controls ---
   const getTouchX = (e: React.TouchEvent) => {
@@ -1766,14 +2016,14 @@ export default function Game() {
 
   return (
     <div className="flex flex-col items-center justify-center min-h-screen bg-slate-900 text-slate-100 font-sans select-none p-4">
-      <div className="relative w-full max-w-[500px] aspect-[2/3] bg-black rounded-xl overflow-hidden shadow-2xl shadow-indigo-500/20 ring-1 ring-white/10">
+      <div className="relative w-[500px] h-[750px] bg-sky-400 rounded-xl overflow-hidden shadow-2xl shadow-indigo-500/20 ring-1 ring-white/10">
         
         {/* Game Canvas */}
         <canvas
           ref={canvasRef}
           width={CANVAS_WIDTH}
           height={CANVAS_HEIGHT}
-          className="block w-full h-full object-contain cursor-crosshair"
+          className="block w-full h-full cursor-crosshair"
           onTouchStart={handleTouchStart}
           onTouchMove={handleTouchMove}
           onTouchEnd={handleTouchEnd}
@@ -1796,7 +2046,14 @@ export default function Game() {
         {gameState === 'PLAYING' && (
           <div className="absolute top-0 left-0 w-full p-4 flex justify-between items-start pointer-events-none">
             <div className="flex flex-col">
-              <span className="text-3xl font-black text-white drop-shadow-md">{score}m</span>
+              <div className="flex items-baseline gap-2">
+                <span className="text-3xl font-black text-white drop-shadow-md">{score}m</span>
+                {jumpCombo > 0 && (
+                  <span className="text-xl font-black italic text-yellow-400 animate-bounce drop-shadow-[0_0_8px_rgba(250,204,21,0.6)]">
+                    {jumpCombo}x!
+                  </span>
+                )}
+              </div>
               <div className="flex items-center gap-2 mt-1">
                 <span className="text-xs font-bold uppercase tracking-wider text-white/80 drop-shadow">Lvl {level}</span>
                 <div className="w-20 h-2 bg-black/30 rounded-full overflow-hidden">
@@ -1818,7 +2075,7 @@ export default function Game() {
               </div>
               <button 
                 onClick={() => setGameState('PAUSED')}
-                className="pointer-events-auto p-2 bg-black/20 hover:bg-black/40 rounded-full backdrop-blur-sm transition-colors"
+                className="pointer-events-auto p-2 bg-black/40 hover:bg-black/60 rounded-full transition-colors"
               >
                 <Pause size={20} className="text-white" />
               </button>
@@ -1826,9 +2083,9 @@ export default function Game() {
           </div>
         )}
 
-        {/* In-Game Action Bar - Moved to vertical sidebar on the right */}
+        {/* In-Game Action Bar - Solid background for stability */}
         {gameState === 'PLAYING' && (
-          <div className="absolute right-4 top-1/2 -translate-y-1/2 flex flex-col gap-3 pointer-events-auto bg-black/40 p-2.5 rounded-2xl backdrop-blur-md border border-white/10 shadow-2xl z-20">
+          <div className="absolute right-4 bottom-6 flex flex-col gap-2 pointer-events-auto bg-slate-900/80 p-2 rounded-2xl border border-white/10 shadow-2xl z-20">
             {SHOP_POWERUPS.map((item) => {
               const count = inventory[item.type];
               const isActive = (item.type === 'SHIELD' && playerRef.current.hasShield) || 
@@ -1869,7 +2126,7 @@ export default function Game() {
                       }
                     }
                   }}
-                  className={`relative w-11 h-11 rounded-xl flex items-center justify-center text-xl transition-all ${
+                  className={`relative w-9 h-9 rounded-xl flex items-center justify-center text-lg transition-all ${
                     count > 0 
                       ? isActive 
                         ? 'bg-white text-black scale-90 ring-2 ring-white/50' 
@@ -1879,7 +2136,7 @@ export default function Game() {
                 >
                   {item.icon}
                   {count > 0 && (
-                    <span className="absolute -top-1 -left-1 bg-yellow-400 text-black text-[9px] font-black min-w-[18px] h-[18px] rounded-full flex items-center justify-center border-2 border-slate-900 shadow-lg px-0.5">
+                    <span className="absolute -top-1 -left-1 bg-yellow-400 text-black text-[8px] font-black min-w-[16px] h-[16px] rounded-full flex items-center justify-center border-2 border-slate-900 shadow-lg px-0.5">
                       {count}
                     </span>
                   )}
@@ -1891,7 +2148,7 @@ export default function Game() {
 
         {/* Main Menu */}
         {gameState === 'MENU' && (
-          <div className="absolute inset-0 bg-slate-900/90 flex flex-col items-center justify-center p-6 backdrop-blur-sm">
+          <div className="absolute inset-0 bg-slate-900 flex flex-col items-center justify-center p-6">
             <div className="mb-12 text-center transform -skew-x-6">
               <h1 className="text-5xl font-black text-transparent bg-clip-text bg-gradient-to-br from-orange-400 to-red-600 uppercase tracking-tighter">
                 Skyward
@@ -1993,7 +2250,7 @@ export default function Game() {
         )}
 
         {gameState === 'SHOP' && (
-          <div className="absolute inset-0 bg-slate-900/95 flex flex-col items-center p-6 backdrop-blur-md overflow-hidden">
+          <div className="absolute inset-0 bg-slate-900 flex flex-col items-center p-6 overflow-hidden">
             <div className="w-full flex justify-between items-center mb-6 mt-4">
               <button 
                 onClick={() => setGameState('MENU')}
@@ -2151,7 +2408,7 @@ export default function Game() {
 
         {/* Leaderboard Overlay */}
         {showLeaderboard && (
-          <div className="absolute inset-0 bg-slate-900/98 flex flex-col p-6 backdrop-blur-xl z-50">
+          <div className="absolute inset-0 bg-slate-900 flex flex-col p-6 z-50">
             <div className="flex justify-between items-center mb-8">
               <h2 className="text-2xl font-black text-white uppercase tracking-widest flex items-center gap-2">
                 <Trophy className="text-yellow-400" />
@@ -2216,7 +2473,7 @@ export default function Game() {
 
         {/* Paused */}
         {gameState === 'PAUSED' && (
-          <div className="absolute inset-0 bg-black/60 flex flex-col items-center justify-center p-6 backdrop-blur-md">
+          <div className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center p-6">
             <h2 className="text-4xl font-black text-white uppercase tracking-widest mb-8">Paused</h2>
             <button 
               onClick={() => setGameState('PLAYING')}
@@ -2237,7 +2494,7 @@ export default function Game() {
 
         {/* Game Over */}
         {gameState === 'GAME_OVER' && (
-          <div className="absolute inset-0 bg-slate-900/95 flex flex-col items-center justify-center p-6 backdrop-blur-md">
+          <div className="absolute inset-0 bg-slate-900 flex flex-col items-center justify-center p-6">
             <h2 className="text-5xl font-black text-red-500 uppercase tracking-tighter mb-2">Game Over</h2>
             
             <div className="flex flex-col items-center mb-8">
