@@ -1,20 +1,42 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
-</div>
+# ☁️ Skyward Bouncer (AI Document Agent)
 
-# Run and deploy your AI Studio app
+[![Next.js](https://img.shields.io/badge/Framework-Next.js_14-black?style=for-the-badge&logo=next.js)](https://nextjs.org/)
+[![Firebase](https://img.shields.io/badge/Backend-Firebase-ffca28?style=for-the-badge&logo=firebase)](https://firebase.google.com/)
+[![Gemini AI](https://img.shields.io/badge/AI-Google_Gemini-blue?style=for-the-badge&logo=google-cloud)](https://ai.google.dev/)
 
-This contains everything you need to run your app locally.
+A sophisticated AI-powered document analysis and intelligent "bouncer" system. Leveraging **Google Gemini Pro**, Skyward Bouncer automates the classification, extraction, and validation of uploaded documents with human-like reasoning.
 
-View your app in AI Studio: https://ai.studio/apps/85c3adf0-61f5-4741-a255-79443a95b0b9
+## 🏗️ Technical Workflow
 
-## Run Locally
+The application implements a secure serverless pipeline for high-speed document processing.
 
-**Prerequisites:**  Node.js
+```mermaid
+graph LR
+    User([User]) --> Upload[Next.js Client]
+    Upload --> Storage[Firebase Storage - Secure]
+    Storage --> Logic[Cloud Functions / API]
+    
+    subgraph "AI Analysis"
+        Logic --> Gemini[Gemini Pro Vision/Text]
+        Gemini --> Classify[Document Classification]
+        Gemini --> Extract[Entity Extraction]
+    end
+    
+    Extract --> DB[(Firestore)]
+    DB --> UI[Real-time Feedback Dashboard]
+```
 
+## 🛠️ Core Capabilities
+- **OCR-Free Extraction**: Uses Gemini's native vision capabilities to "read" handwritten or complex layouts without traditional OCR errors.
+- **Intelligent Validation**: Checks extracted data against business rules (e.g., expiry dates, signature presence).
+- **Infinite Scalability**: Built on a pure serverless architecture (Vercel + Firebase), handling from 1 to 100,000 documents without infrastructure management.
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+## 🚀 Deployment
+
+1. Set up a **Firebase Project** and enable Firestore and Storage.
+2. Add your `GOOGLE_GENERATIVE_AI_API_KEY` to the environment variables.
+3. Run `npm install` and `npm run dev`.
+
+---
+**Developed by Zeca** | *Engineering Intelligent Cloud Systems*
+**Project Skyward © 2026**
