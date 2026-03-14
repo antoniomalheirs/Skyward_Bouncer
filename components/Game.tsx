@@ -224,8 +224,58 @@ type Inventory = {
   SPRING: number;
 };
 
+const platformGradientCache = new Map<string, CanvasGradient>();
+const getPlatformGradient = (ctx: CanvasRenderingContext2D, type: string, height: number, hitsLeft?: number) => {
+  const key = `${type}-${hitsLeft || 0}-${height}`;
+  let grad = platformGradientCache.get(key);
+  if (!grad) {
+    grad = ctx.createLinearGradient(0, 0, 0, height);
+    if (type === 'STATIC') {
+      grad.addColorStop(0, '#66BB6A');
+      grad.addColorStop(0.5, '#4CAF50');
+      grad.addColorStop(1, '#388E3C');
+    } else if (type === 'MOVING') {
+      grad.addColorStop(0, '#42A5F5');
+      grad.addColorStop(1, '#1976D2');
+    } else if (type === 'FRAGILE') {
+      grad.addColorStop(0, '#8D6E63');
+      grad.addColorStop(1, '#5D4037');
+    } else if (type === 'FAKE') {
+      grad.addColorStop(0, '#EEEEEE');
+      grad.addColorStop(1, '#BDBDBD');
+    } else if (type === 'BOUNCY') {
+      grad.addColorStop(0, '#DCE775');
+      grad.addColorStop(1, '#AFB42B');
+    } else if (type === 'CRUMBLING') {
+      if (hitsLeft === 3) {
+        grad.addColorStop(0, '#BDBDBD');
+        grad.addColorStop(1, '#757575');
+      } else if (hitsLeft === 2) {
+        grad.addColorStop(0, '#9E9E9E');
+        grad.addColorStop(1, '#616161');
+      } else {
+        grad.addColorStop(0, '#757575');
+        grad.addColorStop(1, '#424242');
+      }
+    }
+    platformGradientCache.set(key, grad);
+  }
+  return grad;
+};
+
 export default function Game() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  const menuParticles = React.useMemo(() => [...Array(12)].map((_, i) => ({
+    id: i,
+    width: `${4 + Math.random() * 6}px`,
+    height: `${4 + Math.random() * 6}px`,
+    left: `${Math.random() * 100}%`,
+    background: ['#f97316', '#8b5cf6', '#06b6d4', '#ec4899'][i % 4],
+    animationDuration: `${8 + Math.random() * 12}s`,
+    animationDelay: `${Math.random() * 8}s`
+  })), []);
+
   const [gameState, setGameState] = useState<GameState>('MENU');
   const [score, setScore] = useState(0);
   const [highScore, setHighScore] = useState(0);
@@ -1780,75 +1830,56 @@ export default function Game() {
 
         ctx.globalAlpha = p.opacity;
         
-        // Premium Platform Rendering with Gradients and Lighting
-        let gradient = ctx.createLinearGradient(drawX, drawY, drawX, drawY + p.height);
+        ctx.save();
+        ctx.translate(drawX, drawY);
+
+        let gradient = getPlatformGradient(ctx, p.type, p.height, p.hitsLeft);
         
-        if (p.type === 'STATIC') {
-          gradient.addColorStop(0, '#66BB6A');
-          gradient.addColorStop(0.5, '#4CAF50');
-          gradient.addColorStop(1, '#388E3C');
-        } else if (p.type === 'MOVING') {
-          gradient.addColorStop(0, '#42A5F5');
-          gradient.addColorStop(1, '#1976D2');
-        } else if (p.type === 'FRAGILE') {
-          gradient.addColorStop(0, '#8D6E63');
-          gradient.addColorStop(1, '#5D4037');
-        } else if (p.type === 'FAKE') {
-          gradient.addColorStop(0, '#EEEEEE');
-          gradient.addColorStop(1, '#BDBDBD');
-        } else if (p.type === 'BOUNCY') {
-          gradient.addColorStop(0, '#DCE775');
-          gradient.addColorStop(1, '#AFB42B');
-          // Pulse Glow for Bouncy
-          const pulse = (Math.sin(performance.now() / 150) + 1) * 5;
-          ctx.shadowBlur = 10 + pulse;
-          ctx.shadowColor = '#CDDC39';
-        } else if (p.type === 'CRUMBLING') {
-          if (p.hitsLeft === 3) {
-            gradient.addColorStop(0, '#BDBDBD');
-            gradient.addColorStop(1, '#757575');
-          } else if (p.hitsLeft === 2) {
-            gradient.addColorStop(0, '#9E9E9E');
-            gradient.addColorStop(1, '#616161');
-          } else {
-            gradient.addColorStop(0, '#757575');
-            gradient.addColorStop(1, '#424242');
-          }
+        if (p.type === 'BOUNCY') {
+          // Pulse glow removed for mobile performance, using a semi-transparent expanded rect instead
+          const pulseOffset = (Math.sin(performance.now() / 150) + 1) * 2;
+          ctx.fillStyle = 'rgba(205, 220, 57, 0.4)';
+          ctx.beginPath();
+          ctx.roundRect(-pulseOffset, -pulseOffset, p.width + pulseOffset * 2, p.height + pulseOffset * 2, 6);
+          ctx.fill();
         }
+
         // Draw 2.5D Extrusion Depth (Bottom Face)
         const depth = 6;
         ctx.fillStyle = 'rgba(0,0,0,0.6)';
         ctx.beginPath();
-        ctx.roundRect(drawX, drawY + p.height - 2, p.width, depth, [0, 0, 4, 4]);
+        ctx.roundRect(0, p.height - 2, p.width, depth, [0, 0, 4, 4]);
         ctx.fill();
 
         // Draw main body with rounded corners
         ctx.fillStyle = gradient;
         const radius = 4;
         ctx.beginPath();
-        ctx.roundRect(drawX, drawY, p.width, p.height, radius);
+        ctx.roundRect(0, 0, p.width, p.height, radius);
         ctx.fill();
-        ctx.shadowBlur = 0; // Reset shadow
 
         // --- Masterclass 2.0: Detailing ---
         
-        // 1. Rim Light (Top Edge Highlight) - Reflects the "God Rays"
-        const rimGradient = ctx.createLinearGradient(drawX, drawY, drawX, drawY + 4);
-        rimGradient.addColorStop(0, 'rgba(255, 255, 255, 0.8)');
-        rimGradient.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        // 1. Rim Light (Top Edge Highlight)
+        const rimGradient = platformGradientCache.get('rim-4') || ctx.createLinearGradient(0, 0, 0, 4);
+        if (!platformGradientCache.has('rim-4')) {
+          rimGradient.addColorStop(0, 'rgba(255, 255, 255, 0.8)');
+          rimGradient.addColorStop(1, 'rgba(255, 255, 255, 0)');
+          platformGradientCache.set('rim-4', rimGradient);
+        }
         ctx.fillStyle = rimGradient;
-        ctx.fillRect(drawX + 2, drawY, p.width - 4, 3);
+        ctx.fillRect(2, 0, p.width - 4, 3);
 
         // 2. Glass Shell (Oblique Highlights)
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.15)';
         ctx.lineWidth = 1;
         ctx.beginPath();
         // Left oblique
-        ctx.moveTo(drawX + p.width * 0.1, drawY + p.height);
-        ctx.lineTo(drawX + p.width * 0.4, drawY);
+        ctx.moveTo(p.width * 0.1, p.height);
+        ctx.lineTo(p.width * 0.4, 0);
         // Right oblique
-        ctx.moveTo(drawX + p.width * 0.6, drawY + p.height);
-        ctx.lineTo(drawX + p.width * 0.9, drawY);
+        ctx.moveTo(p.width * 0.6, p.height);
+        ctx.lineTo(p.width * 0.9, 0);
         ctx.stroke();
 
         if (p.type === 'BOUNCY') {
@@ -1859,9 +1890,9 @@ export default function Game() {
           ctx.lineWidth = 2;
           ctx.lineJoin = 'round';
           for(let i=0; i<3; i++) {
-             const cx = drawX + p.width/2;
-             const cy = drawY + p.height * 0.8 - offset + i * 8;
-             if (cy > drawY && cy < drawY + p.height) {
+             const cx = p.width/2;
+             const cy = p.height * 0.8 - offset + i * 8;
+             if (cy > 0 && cy < p.height) {
                ctx.moveTo(cx - 10, cy + 4);
                ctx.lineTo(cx, cy - 4);
                ctx.lineTo(cx + 10, cy + 4);
@@ -1873,11 +1904,11 @@ export default function Game() {
         // 3. Inner Shadow/Highlight (Existing, refined)
         ctx.strokeStyle = 'rgba(255,255,255,0.3)';
         ctx.lineWidth = 1;
-        ctx.strokeRect(drawX + 1, drawY + 1, p.width - 2, p.height - 2);
+        ctx.strokeRect(1, 1, p.width - 2, p.height - 2);
         
         // 4. Volume Depth (Bottom Darkening)
         ctx.fillStyle = 'rgba(0,0,0,0.25)';
-        ctx.fillRect(drawX, drawY + p.height - 4, p.width, 4);
+        ctx.fillRect(0, p.height - 4, p.width, 4);
 
         // Draw cracks for crumbling platforms
         if (p.type === 'CRUMBLING' && p.hitsLeft !== undefined && p.hitsLeft < 3) {
@@ -1885,17 +1916,19 @@ export default function Game() {
           ctx.lineWidth = 2;
           ctx.beginPath();
           if (p.hitsLeft <= 2) {
-            ctx.moveTo(drawX + 10, drawY);
-            ctx.lineTo(drawX + 20, drawY + 8);
-            ctx.lineTo(drawX + 15, drawY + p.height);
+            ctx.moveTo(10, 0);
+            ctx.lineTo(20, 8);
+            ctx.lineTo(15, p.height);
           }
           if (p.hitsLeft <= 1) {
-            ctx.moveTo(drawX + p.width - 10, drawY);
-            ctx.lineTo(drawX + p.width - 20, drawY + 8);
-            ctx.lineTo(drawX + p.width - 15, drawY + p.height);
+            ctx.moveTo(p.width - 10, 0);
+            ctx.lineTo(p.width - 20, 8);
+            ctx.lineTo(p.width - 15, p.height);
           }
           ctx.stroke();
         }
+
+        ctx.restore();
 
         ctx.globalAlpha = 1;
       });
@@ -1918,8 +1951,14 @@ export default function Game() {
         ctx.scale(scale, scale);
         ctx.translate(-(p.x + 10), -(p.y + 10));
 
-        ctx.shadowBlur = 10 + Math.sin(performance.now() / 150) * 5;
-        ctx.shadowColor = pColor;
+        // Mobile optimized glow
+        const pulse = Math.sin(performance.now() / 150) * 0.1 + 0.2;
+        ctx.fillStyle = pColor;
+        ctx.globalAlpha = pulse;
+        ctx.beginPath();
+        ctx.arc(p.x + 10, p.y + 10, 15, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
 
         // --- NEW: Orbital Aura ---
         if (p.type !== 'COIN' && p.type !== 'GEM') {
@@ -2064,7 +2103,6 @@ export default function Game() {
           ctx.fillRect(p.x + 13, p.y + 18, 4, 2);
         }
 
-        ctx.shadowBlur = 0;
         ctx.restore();
       });
 
@@ -2190,10 +2228,12 @@ export default function Game() {
         ctx.fillRect(drawX, drawY, drawWidth, drawHeight);
         ctx.strokeStyle = '#00FF00';
         ctx.lineWidth = 3;
-        ctx.shadowBlur = 15;
-        ctx.shadowColor = '#00FF00';
         ctx.strokeRect(drawX, drawY, drawWidth, drawHeight);
-        ctx.shadowBlur = 0;
+        
+        // Fast glow fallback instead of shadowBlur
+        ctx.strokeStyle = 'rgba(0, 255, 0, 0.4)';
+        ctx.lineWidth = 6;
+        ctx.strokeRect(drawX - 2, drawY - 2, drawWidth + 4, drawHeight + 4);
       } else {
         ctx.fillStyle = playerColor;
         ctx.fillRect(drawX, drawY, drawWidth, drawHeight);
@@ -2308,15 +2348,12 @@ export default function Game() {
         drawFlame(player.x - 3.5, player.y + 30);
         drawFlame(player.x + player.width + 3.5, player.y + 30);
         
-        // Glow effect
-        ctx.shadowBlur = 20;
-        ctx.shadowColor = '#FF5722';
+        // Glow effect (optimized)
         ctx.fillStyle = 'rgba(255, 87, 34, 0.3)';
         ctx.beginPath();
         ctx.arc(player.x - 3, player.y + 35, 15, 0, Math.PI * 2);
         ctx.arc(player.x + player.width + 3, player.y + 35, 15, 0, Math.PI * 2);
         ctx.fill();
-        ctx.shadowBlur = 0;
       }
 
       if (player.magnetTimer > 0) {
@@ -2622,13 +2659,13 @@ export default function Game() {
           >
             {/* Animated background particles */}
             <div className="absolute inset-0 pointer-events-none overflow-hidden">
-              {[...Array(12)].map((_, i) => (
-                <div key={i} className="absolute rounded-full opacity-20" style={{
-                  width: `${4 + Math.random() * 6}px`, height: `${4 + Math.random() * 6}px`,
-                  left: `${Math.random() * 100}%`, bottom: `-5%`,
-                  background: ['#f97316', '#8b5cf6', '#06b6d4', '#ec4899'][i % 4],
-                  animation: `particle-drift ${8 + Math.random() * 12}s linear infinite`,
-                  animationDelay: `${Math.random() * 8}s`,
+              {menuParticles.map((p) => (
+                <div key={p.id} className="absolute rounded-full opacity-20" style={{
+                  width: p.width, height: p.height,
+                  left: p.left, bottom: `-5%`,
+                  background: p.background,
+                  animation: `particle-drift ${p.animationDuration} linear infinite`,
+                  animationDelay: p.animationDelay,
                 }} />
               ))}
             </div>
